@@ -1,17 +1,75 @@
 {% extends "base.html" %}
-{% block title %}Change loan{% endblock %}
+{% import "_icons.html" as ui %}
+{% block title %}Change loan · Equipment Lending{% endblock %}
+
 {% block content %}
-<h1>Change loan #{{ loan.id }}</h1>
-<p class="muted">{{ item.name }} (equipment #{{ item.id }}) · currently {{ loan.from_date }} → {{ loan.to_date }} · {{ loan.status }}</p>
-<section>
-  {% if loan.status == 'active' %}
-  <form class="inline" method="post">
-    <label>From <input type="date" name="from_date" required value="{{ form.get('from_date','') }}"></label>
-    <label>To <input type="date" name="to_date" required value="{{ form.get('to_date','') }}"></label>
-    <button>Save</button>
-    <a class="btn secondary" href="{{ url_for('web.loans_page') }}">Back</a>
-  </form>
-  {% else %}<p>This loan is {{ loan.status }} and can no longer be changed.</p>
-  <a class="btn secondary" href="{{ url_for('web.loans_page') }}">Back</a>{% endif %}
-</section>
+<div class="edit-shell">
+  <a class="back-link" href="{{ url_for('web.loans_page') }}">{{ ui.icon('arrow-left', 15) }} Back to loans</a>
+
+  <section class="page-head page-head--compact" aria-labelledby="page-title">
+    <div class="page-head__copy">
+      <p class="eyebrow">{{ ui.icon('calendar', 13) }} Loan #{{ loan.id }}</p>
+      <h1 id="page-title"><span class="gradient-text">Change loan</span></h1>
+      <p class="lede">Reschedule this hand-off. The new range is checked against every other active loan.</p>
+    </div>
+  </section>
+
+  <div class="loan-summary">
+    <div class="eq">
+      <span class="loan-avatar" aria-hidden="true">{{ item.name[:1]|upper }}</span>
+      <span class="eq-text">
+        <strong>{{ item.name }}</strong>
+        <small>Equipment #{{ item.id }} · Loan #{{ loan.id }}</small>
+      </span>
+    </div>
+    <div class="summary-meta">
+      <span class="summary-dates">
+        <span class="date-label">Current</span>
+        <time datetime="{{ loan.from_date }}">{{ loan.from_date }}</time>
+        {{ ui.icon('arrow-right', 13) }}
+        <time datetime="{{ loan.to_date }}">{{ loan.to_date }}</time>
+      </span>
+      <span class="tag {{ loan.status }}"><span class="status-dot" aria-hidden="true"></span>{{ loan.status }}</span>
+    </div>
+  </div>
+
+  <section class="panel form-panel" aria-labelledby="form-title">
+    <div class="panel-head">
+      <span class="icon-chip icon-chip--cyan" aria-hidden="true">{{ ui.icon('calendar', 20) }}</span>
+      <div>
+        <h2 id="form-title">New date range</h2>
+        <p class="panel-sub">Both dates are inclusive. An overlap with another active loan will be rejected.</p>
+      </div>
+    </div>
+
+    {% if loan.status == 'active' %}
+    <form method="post" class="form-stack">
+      <div class="form-grid-2">
+        <label class="field">
+          <span class="field-label">From</span>
+          <input type="date" name="from_date" required value="{{ form.get('from_date','') }}">
+        </label>
+        <label class="field">
+          <span class="field-label">To</span>
+          <input type="date" name="to_date" required value="{{ form.get('to_date','') }}">
+        </label>
+      </div>
+
+      <div class="form-actions">
+        <button class="btn btn-primary" type="submit">{{ ui.icon('check', 17) }} Save new dates</button>
+        <a class="btn btn-ghost" href="{{ url_for('web.loans_page') }}">{{ ui.icon('x', 16) }} Back</a>
+      </div>
+    </form>
+    {% else %}
+    <div class="notice">
+      <span class="icon-chip icon-chip--pink" aria-hidden="true">{{ ui.icon('ban', 20) }}</span>
+      <div>
+        <h3>This loan is read-only</h3>
+        <p>This loan is {{ loan.status }} and can no longer be changed.</p>
+        <a class="btn btn-ghost btn-sm" href="{{ url_for('web.loans_page') }}">{{ ui.icon('arrow-left', 15) }} Back to loans</a>
+      </div>
+    </div>
+    {% endif %}
+  </section>
+</div>
 {% endblock %}

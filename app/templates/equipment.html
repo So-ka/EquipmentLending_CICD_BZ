@@ -1,44 +1,151 @@
 {% extends "base.html" %}
+{% import "_icons.html" as ui %}
+{% set is_searching = searching|default(false) %}
 {% block title %}Equipment · Equipment Lending{% endblock %}
+
 {% block content %}
-<h1>Equipment</h1>
-
-<section>
-  <h2>Add equipment</h2>
-  <form class="inline" method="post" action="{{ url_for('web.equipment_add') }}">
-    <label>Name <input name="name" required maxlength="100" value="{{ form.get('name','') }}"></label>
-    <label style="flex:1">Description <input name="description" maxlength="500" value="{{ form.get('description','') }}"></label>
-    <button>Add</button>
-  </form>
+<section class="page-head" aria-labelledby="page-title">
+  <div class="page-head__copy">
+    <p class="eyebrow">{{ ui.icon('sparkles', 13) }} Inventory control</p>
+    <h1 id="page-title"><span class="gradient-text">Equipment</span></h1>
+    <p class="lede">Register gear, scan availability for a date range, and keep every lending-ready item in one tidy place.</p>
+  </div>
+  <div class="stat-row" aria-label="Inventory overview">
+    <div class="stat">
+      <span class="stat-value" data-count="{{ items|length }}">{{ items|length }}</span>
+      <span class="stat-label">{{ 'Free to borrow' if is_searching else 'Items in inventory' }}</span>
+    </div>
+    <div class="stat">
+      <span class="stat-value stat-value--text"><span class="live-dot" aria-hidden="true"></span>{{ 'Filtered' if is_searching else 'Live' }}</span>
+      <span class="stat-label">Availability check</span>
+    </div>
+  </div>
 </section>
 
-<section>
-  <h2>Find available equipment</h2>
-  <form class="inline" method="get" action="{{ url_for('web.equipment_page') }}">
-    <label>From <input type="date" name="available_from" value="{{ search.available_from }}"></label>
-    <label>To <input type="date" name="available_to" value="{{ search.available_to }}"></label>
-    <button>Search</button>
-    {% if searching %}<a class="btn secondary" href="{{ url_for('web.equipment_page') }}">Clear</a>{% endif %}
-  </form>
-</section>
+<div class="workbench">
+  <section class="panel" aria-labelledby="add-title">
+    <div class="panel-head">
+      <span class="icon-chip" aria-hidden="true">{{ ui.icon('plus', 20) }}</span>
+      <div>
+        <h2 id="add-title">Add equipment</h2>
+        <p class="panel-sub">Give a new item a name and a short description so it is easy to recognise later.</p>
+      </div>
+    </div>
+    <form class="inline-form" method="post" action="{{ url_for('web.equipment_add') }}">
+      <label class="field">
+        <span class="field-label">Name</span>
+        <input name="name" required maxlength="100" placeholder="e.g. Sony A7 IV" autocomplete="off" value="{{ form.get('name','') }}">
+      </label>
+      <label class="field field--grow">
+        <span class="field-label">Description</span>
+        <input name="description" maxlength="500" placeholder="Short note — condition, accessories, location…" autocomplete="off" value="{{ form.get('description','') }}">
+      </label>
+      <div class="inline-actions">
+        <button class="btn btn-primary" type="submit">{{ ui.icon('plus', 17) }} Add equipment</button>
+      </div>
+    </form>
+  </section>
 
-<section>
-  <h2>{% if searching %}Available {{ search.available_from }} → {{ search.available_to }}{% else %}All equipment{% endif %}</h2>
+  <section class="panel" aria-labelledby="find-title">
+    <div class="panel-head">
+      <span class="icon-chip icon-chip--cyan" aria-hidden="true">{{ ui.icon('calendar', 20) }}</span>
+      <div>
+        <h2 id="find-title">Availability radar</h2>
+        <p class="panel-sub">Find gear that is completely free during an inclusive date range.</p>
+      </div>
+    </div>
+    <form class="inline-form" method="get" action="{{ url_for('web.equipment_page') }}">
+      <label class="field">
+        <span class="field-label">From</span>
+        <input type="date" name="available_from" value="{{ search.available_from }}">
+      </label>
+      <label class="field">
+        <span class="field-label">To</span>
+        <input type="date" name="available_to" value="{{ search.available_to }}">
+      </label>
+      <div class="inline-actions">
+        <button class="btn btn-primary" type="submit">{{ ui.icon('search', 17) }} Search</button>
+        {% if is_searching %}
+        <a class="btn btn-ghost" href="{{ url_for('web.equipment_page') }}">{{ ui.icon('x', 16) }} Clear</a>
+        {% endif %}
+      </div>
+    </form>
+  </section>
+</div>
+
+<section class="collection" aria-labelledby="inventory-title">
+  <div class="section-head">
+    <div>
+      <h2 id="inventory-title">
+        {% if is_searching %}
+          Available {{ search.available_from }}{% if search.available_from and search.available_to %} → {% endif %}{{ search.available_to }}
+        {% else %}
+          All equipment
+        {% endif %}
+        <span class="count-pill">{{ items|length }}</span>
+      </h2>
+      <p class="panel-sub">
+        {% if is_searching %}Items with no active loan overlapping this range.{% else %}Everything currently registered in the workspace.{% endif %}
+      </p>
+    </div>
+    {% if is_searching %}
+    <a class="btn btn-ghost btn-sm" href="{{ url_for('web.equipment_page') }}">{{ ui.icon('arrow-left', 15) }} View all</a>
+    {% endif %}
+  </div>
+
   {% if items %}
-  <table>
-    <tr><th>ID</th><th>Name</th><th>Description</th><th></th></tr>
+  <div class="card-grid">
     {% for e in items %}
-    <tr>
-      <td>{{ e.id }}</td><td>{{ e.name }}</td><td class="muted">{{ e.description or '' }}</td>
-      <td class="actions">
-        <a class="btn secondary" href="{{ url_for('web.loans_page', equipment_id=e.id) }}">Loans</a>
-        <a class="btn secondary" href="{{ url_for('web.equipment_edit', equipment_id=e.id) }}">Edit</a>
+    <article class="equip-card" style="--i: {{ loop.index0 }}" data-glow aria-labelledby="equip-title-{{ e.id }}">
+      <div class="equip-top">
+        <span class="equip-icon" aria-hidden="true">{{ ui.icon('box', 22) }}</span>
+        <span class="id-chip">#{{ e.id }}</span>
+      </div>
+
+      <div class="equip-body">
+        <h3 class="equip-name" id="equip-title-{{ e.id }}">{{ e.name }}</h3>
+        {% if e.description %}
+        <p class="equip-desc">{{ e.description }}</p>
+        {% else %}
+        <p class="equip-desc is-empty">No description yet.</p>
+        {% endif %}
+      </div>
+
+      <div class="equip-actions">
+        <a class="btn btn-soft btn-sm" href="{{ url_for('web.loans_page', equipment_id=e.id) }}">
+          {{ ui.icon('list', 15) }} Loans {{ ui.icon('arrow-right', 13) }}
+        </a>
+        <span class="spacer"></span>
+        <a class="icon-btn" href="{{ url_for('web.equipment_edit', equipment_id=e.id) }}"
+           aria-label="Edit {{ e.name }}" title="Edit equipment">{{ ui.icon('pencil', 16) }}</a>
         <form method="post" action="{{ url_for('web.equipment_delete', equipment_id=e.id) }}"
-              onsubmit="return confirm('Remove {{ e.name|e }}?')"><button class="danger">Remove</button></form>
-      </td>
-    </tr>
+              data-confirm="Remove {{ e.name|e }} from the inventory?"
+              onsubmit="return confirm(this.dataset.confirm)">
+          <button class="icon-btn icon-btn--danger" type="submit"
+                  aria-label="Remove {{ e.name }}" title="Remove equipment">{{ ui.icon('trash', 16) }}</button>
+        </form>
+      </div>
+    </article>
     {% endfor %}
-  </table>
-  {% else %}<p class="muted">{% if searching %}No equipment available in that date range.{% else %}No equipment registered.{% endif %}</p>{% endif %}
+  </div>
+  {% else %}
+  <div class="empty">
+    <span class="empty-icon" aria-hidden="true">{{ ui.icon('box', 30) }}</span>
+    <div>
+      {% if is_searching %}
+      <h3>No equipment available in that date range</h3>
+      <p>Every registered item is booked inside these dates. Try widening the range or browse the full inventory.</p>
+      {% else %}
+      <h3>No equipment registered</h3>
+      <p>The inventory is waiting for its first item. Use the form above to add something worth lending.</p>
+      {% endif %}
+    </div>
+    {% if is_searching %}
+    <a class="btn btn-ghost" href="{{ url_for('web.equipment_page') }}">{{ ui.icon('arrow-left', 15) }} Browse all equipment</a>
+    {% else %}
+    <a class="btn btn-primary" href="#add-title">{{ ui.icon('plus', 16) }} Add your first item</a>
+    {% endif %}
+  </div>
+  {% endif %}
 </section>
 {% endblock %}

@@ -1,56 +1,116 @@
+{%- import "_icons.html" as ui -%}
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="description" content="Equipment Lending — a calm, modern workspace for lending gear.">
 <title>{% block title %}Equipment Lending{% endblock %}</title>
-<style>
-  :root { --bg:#f6f7f9; --card:#fff; --ink:#1c2430; --muted:#5d6b7c; --line:#dde2e8;
-          --accent:#2457d6; --ok:#157347; --err:#b3261e; }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg:#14181e; --card:#1d232c; --ink:#e7ebf0; --muted:#9aa7b6; --line:#2d3641;
-            --accent:#7aa2ff; --ok:#5fd08f; --err:#ff8a80; } }
-  * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui,sans-serif; }
-  header { background:var(--card); border-bottom:1px solid var(--line); }
-  nav { max-width:960px; margin:0 auto; padding:12px 16px; display:flex; gap:20px; align-items:center; flex-wrap:wrap; }
-  nav strong { margin-right:auto; }
-  a { color:var(--accent); }
-  main { max-width:960px; margin:0 auto; padding:16px; }
-  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
-  h1 { font-size:1.4rem; margin:.2rem 0 1rem; } h2 { font-size:1.1rem; margin:0 0 .75rem; }
-  form.inline { display:flex; flex-wrap:wrap; gap:12px; align-items:end; }
-  label { display:flex; flex-direction:column; font-size:.85rem; color:var(--muted); gap:4px; }
-  input, select, textarea { font:inherit; padding:7px 9px; border:1px solid var(--line); border-radius:6px;
-          background:var(--bg); color:var(--ink); min-width:0; }
-  button, .btn { font:inherit; padding:7px 14px; border-radius:6px; border:1px solid var(--accent);
-          background:var(--accent); color:#fff; cursor:pointer; text-decoration:none; display:inline-block; }
-  button.secondary, .btn.secondary { background:transparent; color:var(--accent); }
-  button.danger { background:transparent; color:var(--err); border-color:var(--err); }
-  table { width:100%; border-collapse:collapse; }
-  th, td { text-align:left; padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:middle; }
-  th { font-size:.8rem; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
-  td.actions { display:flex; gap:8px; flex-wrap:wrap; }
-  td.actions form { margin:0; }
-  .flash { padding:10px 14px; border-radius:8px; margin-bottom:12px; border:1px solid; }
-  .flash.ok { color:var(--ok); border-color:var(--ok); } .flash.error { color:var(--err); border-color:var(--err); }
-  .muted { color:var(--muted); } .tag { font-size:.8rem; padding:2px 8px; border-radius:99px; border:1px solid var(--line); }
-  .tag.active { color:var(--ok); border-color:var(--ok); } .tag.cancelled { color:var(--muted); }
-  @media (max-width:600px) { th:nth-child(1), td:nth-child(1) { display:none; } }
-</style>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%238b5cf6'/%3E%3Cstop offset='1' stop-color='%230891b2'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Cpath d='M20 25.5 32 19l12 6.5v13L32 45l-12-6.5zM20 25.5l12 6.5 12-6.5M32 32v13' fill='none' stroke='white' stroke-width='2.6' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Sora:wght@500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+<script>
+  (function () {
+    var saved = null;
+    try { saved = localStorage.getItem("lending-theme"); } catch (e) {}
+    var forced = new URLSearchParams(window.location.search).get("theme");
+    var prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+    var theme = forced === "light" || forced === "dark" ? forced
+      : (saved === "light" || saved === "dark" ? saved : (prefersLight ? "light" : "dark"));
+    document.documentElement.dataset.theme = theme;
+  })();
+</script>
 </head>
 <body>
-<header><nav>
-  <strong>Equipment Lending</strong>
-  <a href="{{ url_for('web.equipment_page') }}">Equipment</a>
-  <a href="{{ url_for('web.loans_page') }}">Loans</a>
-  <a href="{{ url_for('api.docs') }}">API docs</a>
-</nav></header>
-<main>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<div class="aurora" aria-hidden="true"><span></span><span></span><span></span></div>
+<div class="noise" aria-hidden="true"></div>
+
+{% set nav_equipment = request.endpoint in ['web.equipment_page', 'web.equipment_add', 'web.equipment_edit', 'web.equipment_delete'] %}
+{% set nav_loans = request.endpoint in ['web.loans_page', 'web.loans_add', 'web.loan_edit', 'web.loan_cancel'] %}
+
+<header class="site-header">
+  <nav class="nav" aria-label="Primary">
+    <a class="brand" href="{{ url_for('web.equipment_page') }}">
+      <span class="brand-mark">{{ ui.icon('box', 20) }}</span>
+      <span class="brand-text">
+        <strong>Equipment Lending</strong>
+        <small>Lending workspace</small>
+      </span>
+    </a>
+
+    <div class="nav-links">
+      <a class="nav-link {{ 'is-active' if nav_equipment }}" href="{{ url_for('web.equipment_page') }}"
+         {% if nav_equipment %}aria-current="page"{% endif %}>
+        {{ ui.icon('box', 17) }} Equipment
+      </a>
+      <a class="nav-link {{ 'is-active' if nav_loans }}" href="{{ url_for('web.loans_page') }}"
+         {% if nav_loans %}aria-current="page"{% endif %}>
+        {{ ui.icon('list', 17) }} Loans
+      </a>
+      <a class="nav-link" href="{{ url_for('api.docs') }}" target="_blank" rel="noopener">
+        {{ ui.icon('activity', 17) }} API docs {{ ui.icon('external', 13) }}
+      </a>
+    </div>
+
+    <div class="nav-actions">
+      <button class="icon-btn theme-toggle" id="theme-toggle" type="button" aria-label="Switch theme" title="Switch theme">
+        {{ ui.icon('sun', 18, 'ico-sun') }}
+        {{ ui.icon('moon', 18, 'ico-moon') }}
+      </button>
+    </div>
+  </nav>
+</header>
+
+<main id="main" class="shell">
   {% with messages = get_flashed_messages(with_categories=true) %}
-    {% for cat, msg in messages %}<div class="flash {{ cat }}" role="{{ 'alert' if cat == 'error' else 'status' }}">{{ msg }}</div>{% endfor %}
+    {% if messages %}
+    <div class="flash-stack" aria-live="polite">
+      {% for cat, msg in messages %}
+      <div class="flash {{ cat }}{{ ' flash--sticky' if cat == 'error' }}" role="{{ 'alert' if cat == 'error' else 'status' }}"
+           data-timeout="{{ 0 if cat == 'error' else 6000 }}"
+           style="--flash-time: 6s">
+        <span class="flash-icon">{{ ui.icon('alert', 16) if cat == 'error' else ui.icon('check', 16) }}</span>
+        <span class="flash-text">{{ msg }}</span>
+        <button class="flash-close" type="button" aria-label="Dismiss message">{{ ui.icon('x', 14) }}</button>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
   {% endwith %}
+
   {% block content %}{% endblock %}
 </main>
+
+<footer class="site-footer">
+  <div class="footer-inner">
+    <span class="footer-brand">{{ ui.icon('box', 15) }} Equipment Lending</span>
+    <span class="footer-sep">·</span>
+    <a href="{{ url_for('api.docs') }}" target="_blank" rel="noopener">REST API</a>
+    <a href="{{ url_for('api.health') }}">API status</a>
+    <span class="footer-sep">·</span>
+    <span class="footer-meta"><span class="live-dot" aria-hidden="true"></span> Flask + SQLite</span>
+    <span class="footer-spacer"></span>
+    <span>Built for clear hand-offs.</span>
+  </div>
+</footer>
+
+<dialog class="confirm" id="confirm-dialog" aria-labelledby="confirm-title">
+  <form method="dialog" class="confirm-body">
+    <span class="confirm-icon">{{ ui.icon('alert', 22) }}</span>
+    <h2 id="confirm-title">Are you sure?</h2>
+    <p data-confirm-text>This action cannot be undone.</p>
+    <div class="confirm-actions">
+      <button class="btn btn-ghost" type="submit" value="cancel">Keep it</button>
+      <button class="btn btn-danger" type="submit" value="confirm">Yes, continue</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="{{ url_for('static', filename='app.js') }}" defer></script>
 </body>
 </html>
