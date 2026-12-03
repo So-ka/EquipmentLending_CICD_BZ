@@ -14,15 +14,15 @@ __pycache__/
 .idea/
 .DS_Store
 
-
 # Local environments / caches
 .venv/
 .pytest_cache/
 data/
+htmlcov/
+coverage.xml
+.coverage
+junit.xml
 
 .github/
 .gitlab-ci.yml
 scripts/
-htmlcov/
-coverage.xml
-.coverage

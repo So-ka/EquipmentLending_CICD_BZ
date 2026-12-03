@@ -1,19 +1,32 @@
 openapi: 3.0.3
 info:
   title: Equipment Lending API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Manage equipment and loans of that equipment.
+
+    The public contract is served by nginx, which routes equipment calls to the
+    *items* service and loan calls to the *loans* service. Each service owns its
+    own PostgreSQL database; nothing is shared.
 
     **Rules enforced by the API**
     * Dates are `YYYY-MM-DD`; ranges are inclusive (a loan ending on the 5th
       conflicts with one starting on the 5th).
     * `from_date` must not be after `to_date`.
-    * Two *active* loans of the same equipment may not overlap. Cancelled loans
-      never conflict.
+    * Two *active* loans of the same equipment may not overlap. This is a
+      PostgreSQL exclusion constraint, so concurrent requests cannot both win.
+      Cancelled loans never conflict.
     * Only active loans can be changed. Cancelling is idempotent.
     * Equipment with active loans cannot be deleted (cancel the loans first).
       Its cancelled loans are removed together with it.
+
+    **Cross-service calls**
+    * The availability filter asks the loans service which items are busy in
+      the requested date range.
+    * A new loan is refused when the equipment does not exist and when the
+      items service cannot be reached.
+    * Services fail closed: if a dependency is unreachable the request returns
+      `503 service_unavailable` instead of guessing an answer.
 
     All errors use the same JSON envelope (see `Error`).
 servers:
@@ -27,11 +40,11 @@ paths:
   /health:
     get:
       tags: [System]
-      summary: Liveness and database check
+      summary: Liveness and database check (items service)
       operationId: health
       responses:
         "200":
-          description: Service is up.
+          description: The items service and its database are reachable.
           content:
             application/json:
               schema:
@@ -63,6 +76,7 @@ paths:
                   - {id: 2, name: Camera, description: DSLR camera}
                 count: 1
         "400": {$ref: "#/components/responses/ValidationError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
     post:
       tags: [Equipment]
       summary: Add equipment
@@ -125,8 +139,9 @@ paths:
       summary: Remove equipment
       operationId: deleteEquipment
       responses:
-        "204": {description: Removed (no body).}
+        "204": {description: Removed (no body). Its cancelled loans are purged too.}
         "404": {$ref: "#/components/responses/NotFound"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
         "409":
           description: The equipment still has active loans.
           content:
@@ -184,6 +199,7 @@ paths:
         "404": {$ref: "#/components/responses/NotFound"}
         "409": {$ref: "#/components/responses/LoanConflict"}
         "415": {$ref: "#/components/responses/UnsupportedMediaType"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
   /loans/{loanId}:
     parameters:
       - $ref: "#/components/parameters/LoanId"
@@ -335,7 +351,7 @@ components:
           properties:
             code:
               type: string
-              enum: [validation_error, bad_request, not_found, conflict, method_not_allowed, unsupported_media_type, internal_error]
+              enum: [validation_error, bad_request, not_found, conflict, method_not_allowed, unsupported_media_type, service_unavailable, internal_error]
             message: {type: string}
             details: {type: object, additionalProperties: true}
   responses:
@@ -373,3 +389,16 @@ components:
           schema: {$ref: "#/components/schemas/Error"}
           example:
             error: {code: unsupported_media_type, message: Content-Type must be application/json., details: {}}
+    ServiceUnavailable:
+      description: |
+        A service this request depends on is unreachable. The request fails
+        closed: availability is never reported as free, and a loan is never
+        created, when the dependency cannot be verified.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+          example:
+            error:
+              code: service_unavailable
+              message: The loans service is unavailable.
+              details: {service: loans}

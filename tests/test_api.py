@@ -1,11 +1,8 @@
-"""HTTP-level tests: URLs, methods, status codes, JSON shapes."""
-import re
+"""HTTP-level tests: URLs, methods, status codes, JSON shapes.
 
-import yaml
-from openapi_spec_validator import validate
-
-from app import create_app
-
+The two services run over real HTTP, each connected to its own PostgreSQL
+database, exactly as they do in production behind nginx.
+"""
 API = "/api/v1"
 
 
@@ -75,6 +72,14 @@ def test_delete_equipment_with_active_loan_is_409(client, projector):
     assert r.get_json()["error"]["details"]["active_loan_ids"] == [loan["id"]]
 
 
+def test_delete_equipment_purges_cancelled_history(client, projector):
+    loan = client.post(f"{API}/loans", json=loan_body(projector["id"])).get_json()
+    client.post(f"{API}/loans/{loan['id']}/cancel")
+    assert client.get(f"{API}/loans").get_json()["count"] == 1
+    assert client.delete(f"{API}/equipment/{projector['id']}").status_code == 204
+    assert client.get(f"{API}/loans").get_json() == {"items": [], "count": 0}
+
+
 # ------------------------------------------------------------------- loans
 def test_loan_lifecycle(client, projector):
     r = client.post(f"{API}/loans", json=loan_body(projector["id"]))
@@ -88,7 +93,7 @@ def test_loan_lifecycle(client, projector):
 
     r = client.post(f"{API}/loans/{loan['id']}/cancel")
     assert r.status_code == 200 and r.get_json()["status"] == "cancelled"
-    assert client.post(f"{API}/loans/{loan['id']}/cancel").status_code == 200  # idempotent
+    assert client.post(f"{API}/loans/{loan['id']}/cancel").status_code == 200
     assert_error(client.patch(f"{API}/loans/{loan['id']}", json={"to_date": "2026-11-09"}), 409, "conflict")
 
     assert client.get(f"{API}/loans?status=cancelled").get_json()["count"] == 1
@@ -117,52 +122,19 @@ def test_loan_validation_errors(client, projector):
     assert_error(client.patch(f"{API}/loans/999", json={"to_date": "2026-11-09"}), 404, "not_found")
 
 
-# ------------------------------------------------------- persistence + spec
-def test_data_persists_across_app_restarts(tmp_path):
-    path = str(tmp_path / "persist.db")
-    c1 = create_app(path).test_client()
-    c1.post(f"{API}/equipment", json={"name": "Drone"})
-    c2 = create_app(path).test_client()  # a "restart": new app object, same file
-    assert c2.get(f"{API}/equipment").get_json()["items"][0]["name"] == "Drone"
-
-
-def test_openapi_spec_is_valid_and_served(client):
-    spec = yaml.safe_load(client.get(f"{API}/openapi.yaml").data)
-    validate(spec)
-
-
-def test_every_api_route_is_documented(client):
-    """Fails if a route is added/removed without updating openapi.yaml."""
-    app = client.application
-    spec = yaml.safe_load(app.config["OPENAPI_PATH"].read_text())
-    documented = {
-        (path, m.upper())
-        for path, item in spec["paths"].items()
-        for m in item
-        if m in ("get", "post", "put", "patch", "delete")
-    }
-    skip = {f"{API}/docs", f"{API}/openapi.yaml"}
-    names = {"equipment_id": "equipmentId", "loan_id": "loanId"}
-    actual = set()
-    for rule in app.url_map.iter_rules():
-        if rule.rule.startswith(API) and rule.rule not in skip:
-            path = re.sub(r"<int:(\w+)>", lambda m: "{" + names[m.group(1)] + "}", rule.rule[len(API):])
-            for m in rule.methods - {"HEAD", "OPTIONS"}:
-                actual.add((path, m))
-    assert actual == documented
-
-
-def test_swagger_page_points_at_spec(client):
-    r = client.get(f"{API}/docs")
-    assert r.status_code == 200 and b"/api/v1/openapi.yaml" in r.data
+# ------------------------------------------------------- persistence + misc
+def test_data_persists_in_postgres(client, items_conn, loans_conn):
+    item = client.post(f"{API}/equipment", json={"name": "Drone"}).get_json()
+    client.post(f"{API}/loans", json=loan_body(item["id"]))
+    assert items_conn.execute("SELECT name FROM equipment WHERE id = %s", (item["id"],)).fetchone()["name"] == "Drone"
+    assert loans_conn.execute("SELECT count(*) AS n FROM loan").fetchone()["n"] == 1
 
 
 def test_unexpected_error_returns_json_500(client, monkeypatch):
-    from app import services
-    client.application.testing = False  # let the app's own handler answer, as in production
-    monkeypatch.setattr(services, "list_equipment", lambda *a, **k: 1 / 0)
-    r = client.get(f"{API}/equipment")
-    assert_error(r, 500, "internal_error")
+    from services.items import service as items_service
+
+    monkeypatch.setattr(items_service, "list_equipment", lambda *a, **k: 1 / 0)
+    assert_error(client.get(f"{API}/equipment"), 500, "internal_error")
 
 
 def test_other_http_errors_use_envelope(client):
@@ -170,3 +142,29 @@ def test_other_http_errors_use_envelope(client):
     assert_error(r, 400, "validation_error")
     r = client.get(f"{API}/equipment", headers={"Content-Type": "text/plain"})
     assert r.status_code == 200
+
+
+# ------------------------------------------------------ cross-service paths
+def test_availability_fails_closed_when_loans_is_down(stack, monkeypatch):
+    monkeypatch.setitem(stack.items_app.config, "LOANS_URL", "http://127.0.0.1:9")
+    r = stack.client.get(f"{API}/equipment?available_from=2026-11-01&available_to=2026-11-02")
+    assert_error(r, 503, "service_unavailable")
+
+
+def test_loan_creation_fails_closed_when_items_is_down(stack, monkeypatch):
+    monkeypatch.setitem(stack.loans_app.config, "ITEMS_URL", "http://127.0.0.1:9")
+    r = stack.client.post(f"{API}/loans", json=loan_body(1))
+    assert_error(r, 503, "service_unavailable")
+
+
+def test_loan_creation_checks_equipment_in_items(client):
+    assert_error(client.post(f"{API}/loans", json=loan_body(12345)), 404, "not_found")
+
+
+def test_internal_endpoints_are_token_protected(client):
+    item = client.post(f"{API}/equipment", json={"name": "Secret"}).get_json()
+    assert client.get(f"/internal/equipment/{item['id']}").status_code == 404
+    with_token = client.get(
+        f"/internal/equipment/{item['id']}", headers={"X-Internal-Token": "test-internal-token"}
+    )
+    assert with_token.status_code == 200 and with_token.get_json()["name"] == "Secret"

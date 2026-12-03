@@ -1,27 +1,113 @@
+name: equipment-lending
+
+x-internal: &internal
+  INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
+  UPSTREAM_TIMEOUT: "2"
+
 services:
-  web:
-    build:
-      context: .
-      target: runtime
-    image: equipment-lending:latest
+  # ------------------------------------------------------------------ edge
+  gateway:
+    build: ./gateway
     ports:
-      - "8000:8000"          # web app: http://localhost:8000
-    environment:
-      LENDING_DB: /data/lending.db
-      SECRET_KEY: ${SECRET_KEY:-dev-only-change-me}
-    volumes:
-      # Named volume: managed by Docker, persists across `down`/`up`,
-      # rebuilds and container removal. Only `docker compose down -v` deletes it.
-      - lending-data:/data
+      - "8000:80"            # the only published port: http://localhost:8000
+    depends_on:
+      items:
+        condition: service_healthy
+      loans:
+        condition: service_healthy
     restart: unless-stopped
 
-  # Run with:  docker compose run --rm tests
-  # (the "test" profile keeps it out of a normal `docker compose up`)
+  # -------------------------------------------------------- items service
+  items:
+    build:
+      context: .
+      target: items
+    environment:
+      <<: *internal
+      DATABASE_URL: postgresql://items:${ITEMS_DB_PASSWORD:-items}@items-db:5432/items
+      LOANS_URL: http://loans:8000
+    depends_on:
+      items-db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  items-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: items
+      POSTGRES_USER: items
+      POSTGRES_PASSWORD: ${ITEMS_DB_PASSWORD:-items}
+    volumes:
+      - items-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U items -d items"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  # -------------------------------------------------------- loans service
+  loans:
+    build:
+      context: .
+      target: loans
+    environment:
+      <<: *internal
+      DATABASE_URL: postgresql://loans:${LOANS_DB_PASSWORD:-loans}@loans-db:5432/loans
+      ITEMS_URL: http://items:8000
+    depends_on:
+      loans-db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  loans-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: loans
+      POSTGRES_USER: loans
+      POSTGRES_PASSWORD: ${LOANS_DB_PASSWORD:-loans}
+    volumes:
+      - loans-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U loans -d loans"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  # ------------------------------------------------------------- tests
+  # docker compose run --rm --build tests   (profile keeps it out of `up`)
+  # The test database is isolated from the development volumes.
+  test-db:
+    image: postgres:16-alpine
+    profiles: ["test"]
+    environment:
+      POSTGRES_DB: items_test
+      POSTGRES_USER: lending
+      POSTGRES_PASSWORD: lending
+    ports:
+      - "55432:5432"          # also lets a local .venv run pytest
+    volumes:
+      - ./db/test-init.sql:/docker-entrypoint-initdb.d/10-loans-test.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lending -d items_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
   tests:
     build:
       context: .
       target: test
     profiles: ["test"]
+    environment:
+      ITEMS_DATABASE_URL: postgresql://lending:lending@test-db:5432/items_test
+      LOANS_DATABASE_URL: postgresql://lending:lending@test-db:5432/loans_test
+      INTERNAL_TOKEN: test-internal-token
+    depends_on:
+      test-db:
+        condition: service_healthy
 
 volumes:
-  lending-data:
+  items-data:
+  loans-data:

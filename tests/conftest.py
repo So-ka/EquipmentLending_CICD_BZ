@@ -1,22 +1,140 @@
+"""Test fixtures: two real services over HTTP, each with its own database.
+
+PostgreSQL is required because the double-booking rule is a PostgreSQL
+exclusion constraint. Run the suite with:
+
+    docker compose run --rm --build tests
+
+or, for a local .venv:
+
+    docker compose up -d test-db
+    .venv\\Scripts\\python -m pytest
+"""
+import os
+import threading
+
+import psycopg
 import pytest
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+from psycopg.rows import dict_row
+from werkzeug.serving import WSGIRequestHandler, make_server
 
-from app import create_app, db
+from services.items.app import create_app as create_items_app
+from services.loans.app import create_app as create_loans_app
+
+from .api_client import Client
+
+ITEMS_DSN = os.environ.get(
+    "ITEMS_DATABASE_URL", "postgresql://lending:lending@localhost:55432/items_test"
+)
+LOANS_DSN = os.environ.get(
+    "LOANS_DATABASE_URL", "postgresql://lending:lending@localhost:55432/loans_test"
+)
+INTERNAL_TOKEN = os.environ.get("INTERNAL_TOKEN", "test-internal-token")
+
+
+class QuietHandler(WSGIRequestHandler):
+    def log(self, type, message, *args):
+        pass
+
+
+def _ensure_database(dsn):
+    params = conninfo_to_dict(dsn)
+    dbname = params.get("dbname", "postgres")
+    admin_dsn = make_conninfo(**{**params, "dbname": "postgres"})
+    try:
+        with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=3) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM pg_database WHERE datname = %s", (dbname,)
+            ).fetchone()
+            if not exists:
+                conn.execute(f'CREATE DATABASE "{dbname}"')
+    except psycopg.OperationalError as exc:
+        pytest.exit(
+            "PostgreSQL is not reachable. Start it with "
+            "`docker compose up -d test-db` (or set ITEMS_DATABASE_URL and "
+            f"LOANS_DATABASE_URL).\n\n{exc}",
+            returncode=1,
+        )
+
+
+@pytest.fixture(scope="session")
+def stack():
+    _ensure_database(ITEMS_DSN)
+    _ensure_database(LOANS_DSN)
+
+    items_app = create_items_app(
+        {
+            "DATABASE_URL": ITEMS_DSN,
+            "LOANS_URL": "http://127.0.0.1:1",
+            "INTERNAL_TOKEN": INTERNAL_TOKEN,
+        }
+    )
+    loans_app = create_loans_app(
+        {
+            "DATABASE_URL": LOANS_DSN,
+            "ITEMS_URL": "http://127.0.0.1:1",
+            "INTERNAL_TOKEN": INTERNAL_TOKEN,
+        }
+    )
+
+    items_server = make_server("127.0.0.1", 0, items_app, threaded=True, request_handler=QuietHandler)
+    loans_server = make_server("127.0.0.1", 0, loans_app, threaded=True, request_handler=QuietHandler)
+
+    items_url = f"http://127.0.0.1:{items_server.server_port}"
+    loans_url = f"http://127.0.0.1:{loans_server.server_port}"
+    items_app.config["LOANS_URL"] = loans_url
+    loans_app.config["ITEMS_URL"] = items_url
+
+    threads = [
+        threading.Thread(target=server.serve_forever, daemon=True)
+        for server in (items_server, loans_server)
+    ]
+    for thread in threads:
+        thread.start()
+
+    yield type(
+        "Stack",
+        (),
+        {
+            "items": items_url,
+            "loans": loans_url,
+            "items_app": items_app,
+            "loans_app": loans_app,
+            "client": Client(items_url, loans_url),
+        },
+    )
+
+    for server in (items_server, loans_server):
+        server.shutdown()
+
+
+@pytest.fixture(autouse=True)
+def clean_databases(stack):
+    with psycopg.connect(ITEMS_DSN) as conn:
+        conn.execute("TRUNCATE equipment RESTART IDENTITY CASCADE")
+    with psycopg.connect(LOANS_DSN) as conn:
+        conn.execute("TRUNCATE loan RESTART IDENTITY CASCADE")
+    yield
 
 
 @pytest.fixture
-def conn(tmp_path):
-    path = str(tmp_path / "test.db")
-    db.init_db(path)
-    c = db.connect(path)
-    yield c
-    c.close()
+def client(stack):
+    return stack.client
 
 
 @pytest.fixture
-def client(tmp_path):
-    app = create_app(str(tmp_path / "api.db"))
-    app.testing = True
-    return app.test_client()
+def items_conn():
+    conn = psycopg.connect(ITEMS_DSN, row_factory=dict_row)
+    yield conn
+    conn.close()
+
+
+@pytest.fixture
+def loans_conn():
+    conn = psycopg.connect(LOANS_DSN, row_factory=dict_row)
+    yield conn
+    conn.close()
 
 
 @pytest.fixture

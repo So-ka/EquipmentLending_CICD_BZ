@@ -1,5 +1,5 @@
 [run]
-source = app, lending
+source = services, lending
 branch = True
 
 [report]

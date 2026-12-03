@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""End-to-end smoke test against a *running* server (stdlib only, so it can be piped into a container).
+"""End-to-end smoke test against a *running* stack (stdlib only).
 
     python scripts/smoke.py http://localhost:8000 write   # create data, check rules
     python scripts/smoke.py http://localhost:8000 read    # check the data survived a restart
-Exit code 0 = pass.
+Exit code 0 = pass. The URL is the nginx gateway, so this exercises routing,
+both services and both databases.
 """
 import json
 import sys
@@ -30,7 +31,7 @@ def check(label, got, want):
         sys.exit(1)
 
 
-def wait_ready(base, seconds=30):
+def wait_ready(base, seconds=60):
     for _ in range(seconds):
         try:
             if call(base, "GET", "/api/v1/health")[0] == 200:
@@ -63,8 +64,10 @@ def main():
         check("equipment free after cancel", body["count"], 1)
         s, body = call(base, "GET", f"{api}/loans")
         check("loan kept as cancelled", [x["status"] for x in body["items"]], ["cancelled"])
-        s = urllib.request.urlopen(base + "/equipment", timeout=5).status
-        check("HTML page /equipment -> 200", s, 200)
+        s = urllib.request.urlopen(base + "/", timeout=5).status
+        check("static SPA / -> 200", s, 200)
+        s = urllib.request.urlopen(base + "/api/v1/docs", timeout=5).status
+        check("API docs -> 200", s, 200)
     elif mode == "read":
         s, body = call(base, "GET", f"{api}/equipment")
         check("equipment survived restart", [e["name"] for e in body["items"]], ["CI projector"])

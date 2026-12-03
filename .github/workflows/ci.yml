@@ -1,6 +1,7 @@
 name: CI
 
-# Build the application, run the unit tests, and build + smoke-test the Docker image.
+# Build the services, run the tests against PostgreSQL, and smoke-test the
+# complete Docker Compose stack through nginx.
 on:
   push:
   pull_request:
@@ -16,6 +17,20 @@ jobs:
   unit-tests:
     name: Build & unit tests
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: lending
+          POSTGRES_PASSWORD: lending
+          POSTGRES_DB: items_test
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U lending -d items_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
     steps:
       - uses: actions/checkout@v4
 
@@ -28,8 +43,8 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
 
-      - name: Byte-compile the application (build check)
-        run: python -m compileall -q app lending.py wsgi.py
+      - name: Byte-compile the services (build check)
+        run: python -m compileall -q services lending.py
 
       - name: Run unit tests
         run: python -m pytest --junitxml=junit.xml
@@ -47,7 +62,7 @@ jobs:
           path: junit.xml
 
   docker:
-    name: Docker image build & smoke test
+    name: Docker Compose build & smoke test
     runs-on: ubuntu-latest
     needs: unit-tests
     steps:
@@ -56,35 +71,33 @@ jobs:
       - name: Validate compose file
         run: docker compose config -q
 
-      - name: Build the image and run the tests inside it
-        run: |
-          docker build --target test -t equipment-lending:test .
-          docker run --rm equipment-lending:test
+      - name: Build the test image and run the tests in it
+        run: docker compose run --rm --build tests
 
-      - name: Start the stack with Docker Compose (builds the runtime image)
+      - name: Start the stack with Docker Compose
         run: docker compose up --build -d --wait
 
-      - name: Smoke test over HTTP
+      - name: Smoke test through nginx
         run: python3 scripts/smoke.py http://localhost:8000 write
 
-      - name: Restart the stack and check the data persisted in the volume
+      - name: Restart the stack and check both databases persisted
         run: |
-          docker compose down
+          docker compose --profile test down
           docker compose up -d --wait
           python3 scripts/smoke.py http://localhost:8000 read
 
       - name: Show container logs on failure
         if: failure()
-        run: docker compose logs web
+        run: docker compose logs
 
       - name: Summary
         if: always()
         run: |
           {
-            echo "### Docker"
-            docker image ls equipment-lending --format '- `{{.Repository}}:{{.Tag}}` — {{.Size}}'
+            echo "### Compose services"
+            docker compose ps --format '- `{{.Service}}` — {{.Status}}'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Tear down
         if: always()
-        run: docker compose down -v
+        run: docker compose --profile test down -v
