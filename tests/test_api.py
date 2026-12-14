@@ -145,9 +145,26 @@ def test_other_http_errors_use_envelope(client):
 
 
 # ------------------------------------------------------ cross-service paths
-def test_availability_fails_closed_when_loans_is_down(stack, monkeypatch):
+def test_availability_fails_closed_before_projection_is_ready(client, projector):
+    r = client.get(f"{API}/equipment?available_from=2026-11-01&available_to=2026-11-02")
+    assert_error(r, 503, "service_unavailable")
+
+
+def test_availability_validates_dates_before_checking_projection(client):
+    r = client.get(f"{API}/equipment?available_from=x&available_to=y")
+    assert_error(r, 400, "validation_error")
+
+
+def test_availability_uses_projection_when_loans_is_down(stack, projector, monkeypatch):
+    assert stack.client.post(f"{API}/loans", json=loan_body(projector["id"])).status_code == 201
     monkeypatch.setitem(stack.items_app.config, "LOANS_URL", "http://127.0.0.1:9")
-    r = stack.client.get(f"{API}/equipment?available_from=2026-11-01&available_to=2026-11-02")
+    r = stack.client.get(f"{API}/equipment?available_from=2026-11-03&available_to=2026-11-04")
+    assert r.status_code == 200 and r.get_json()["items"] == []
+
+
+def test_delete_equipment_fails_closed_when_loans_is_down(stack, projector, monkeypatch):
+    monkeypatch.setitem(stack.items_app.config, "LOANS_URL", "http://127.0.0.1:9")
+    r = stack.client.delete(f"{API}/equipment/{projector['id']}")
     assert_error(r, 503, "service_unavailable")
 
 
@@ -168,3 +185,25 @@ def test_internal_endpoints_are_token_protected(client):
         f"/internal/equipment/{item['id']}", headers={"X-Internal-Token": "test-internal-token"}
     )
     assert with_token.status_code == 200 and with_token.get_json()["name"] == "Secret"
+    assert client.get("/internal/health/projection").status_code == 404
+    health = client.get(
+        "/internal/health/projection", headers={"X-Internal-Token": "test-internal-token"}
+    )
+    assert health.status_code == 200 and health.get_json()["busy_periods"] == 0
+
+
+def test_internal_active_periods_is_token_protected(client, projector):
+    loan = client.post(f"{API}/loans", json=loan_body(projector["id"])).get_json()
+    assert client.get("/internal/loans/active-periods").status_code == 404
+    r = client.get(
+        "/internal/loans/active-periods", headers={"X-Internal-Token": "test-internal-token"}
+    )
+    assert r.status_code == 200
+    assert r.get_json()["items"] == [
+        {
+            "loan_id": loan["id"],
+            "equipment_id": projector["id"],
+            "from_date": "2026-11-01",
+            "to_date": "2026-11-05",
+        }
+    ]

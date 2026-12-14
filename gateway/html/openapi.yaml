@@ -20,12 +20,17 @@ info:
     * Equipment with active loans cannot be deleted (cancel the loans first).
       Its cancelled loans are removed together with it.
 
-    **Cross-service calls**
-    * The availability filter asks the loans service which items are busy in
-      the requested date range.
-    * A new loan is refused when the equipment does not exist and when the
-      items service cannot be reached.
-    * Services fail closed: if a dependency is unreachable the request returns
+    **Cross-service communication**
+    * Frequent loan changes travel through RabbitMQ. The items service applies
+      `loan.*` events to a local read model, and the availability filter reads
+      that projection instead of calling the loans service on every request.
+      The projection is eventually consistent: a very recent change may take a
+      moment to appear in availability results.
+    * Rare operations use authenticated internal HTTP: a new loan checks that
+      the equipment exists, and deleting equipment asks loans to purge its
+      history.
+    * Services fail closed: if a dependency is unreachable, or the availability
+      projection has never been synchronised, the request returns
       `503 service_unavailable` instead of guessing an answer.
 
     All errors use the same JSON envelope (see `Error`).
@@ -391,9 +396,10 @@ components:
             error: {code: unsupported_media_type, message: Content-Type must be application/json., details: {}}
     ServiceUnavailable:
       description: |
-        A service this request depends on is unreachable. The request fails
-        closed: availability is never reported as free, and a loan is never
-        created, when the dependency cannot be verified.
+        A service or projection this request depends on is unavailable, so the
+        answer cannot be verified. The request fails closed: availability is
+        never reported as free, and a loan is never created, when the
+        dependency cannot be verified.
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}

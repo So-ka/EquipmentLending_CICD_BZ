@@ -1,6 +1,8 @@
 """CLI tests: the command surface now drives the public REST API."""
 import pytest
 
+from .conftest import drain_outbox
+
 API_SUFFIX = "/api/v1"
 
 
@@ -14,6 +16,7 @@ def _cli(monkeypatch, stack, capsys, *argv):
         code = 0
     except SystemExit as exc:
         code = exc.code
+    drain_outbox()  # the CLI bypasses ProjectingClient; simulate the broker hop
     out = capsys.readouterr()
     return code, out.out, out.err
 

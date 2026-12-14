@@ -1,13 +1,20 @@
-.PHONY: up down test test-db test-local logs reset
+.PHONY: up down test test-db test-local logs reset build-items build-loans
 
 # Start the whole stack in the background -> http://localhost:8000
+# RabbitMQ management UI -> http://localhost:15672
 up:
 	docker compose up --build -d --wait
 
-# Stop it. Both PostgreSQL volumes are kept. The "test" profile is included so
-# a test-db started by `make test` is stopped as well.
+# Stop it. All volumes are kept. The "test" profile is included so a test-db
+# started by `make test` is stopped as well.
 down:
 	docker compose --profile test down
+
+# Build one service independently (each service has its own Dockerfile).
+build-items:
+	docker compose build items
+build-loans:
+	docker compose build loans
 
 # Run the full test suite inside Docker (starts an isolated test database).
 test:
@@ -22,8 +29,8 @@ test-local: test-db
 	python3 -m venv .venv && .venv/bin/pip install -q -r requirements-dev.txt && .venv/bin/python -m pytest
 
 logs:
-	docker compose logs -f gateway items loans
+	docker compose logs -f gateway items loans items-consumer loans-publisher rabbitmq
 
-# DANGER: stops the app AND deletes both database volumes (plus test-db).
+# DANGER: stops the app AND deletes all database and RabbitMQ volumes (plus test-db).
 reset:
 	docker compose --profile test down -v

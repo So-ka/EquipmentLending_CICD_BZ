@@ -1,11 +1,13 @@
 """Unit tests for the business rules, against real PostgreSQL."""
 import concurrent.futures
 import threading
+from datetime import date
 
 import pytest
 
 from services.common.dates import parse_date, ranges_overlap
-from services.common.errors import ConflictError, NotFoundError, ValidationError
+from services.common.errors import ConflictError, NotFoundError, UpstreamError, ValidationError
+from services.items import projection as items_projection
 from services.items import service as items
 from services.loans import service as loans
 
@@ -188,8 +190,9 @@ def test_list_loans_filters(loans_conn, items_conn, eq):
 # ------------------------------------------------------------ availability
 def test_availability_search(items_conn, loans_conn, eq):
     other = items.create_equipment(items_conn, "Laptop")["id"]
-    make_loan(loans_conn, eq)
-    busy = lambda start, end: loans.active_equipment_ids(loans_conn, start, end)  # noqa: E731
+    loan = make_loan(loans_conn, eq)
+    items_projection.apply_event(items_conn, "loan.created", loan)
+    busy = lambda start, end: items_projection.busy_equipment_ids(items_conn, start, end)  # noqa: E731
     free = items.list_equipment(items_conn, "2026-11-04", "2026-11-08", busy_ids_fn=busy)
     assert [e["id"] for e in free] == [other]
     assert len(items.list_equipment(items_conn, "2026-11-06", "2026-11-08", busy_ids_fn=busy)) == 2
@@ -197,8 +200,10 @@ def test_availability_search(items_conn, loans_conn, eq):
 
 def test_availability_ignores_cancelled_loans(items_conn, loans_conn, eq):
     loan = make_loan(loans_conn, eq)
-    loans.cancel_loan(loans_conn, loan["id"])
-    busy = lambda start, end: loans.active_equipment_ids(loans_conn, start, end)  # noqa: E731
+    items_projection.apply_event(items_conn, "loan.created", loan)
+    cancelled = loans.cancel_loan(loans_conn, loan["id"])
+    items_projection.apply_event(items_conn, "loan.cancelled", cancelled)
+    busy = lambda start, end: items_projection.busy_equipment_ids(items_conn, start, end)  # noqa: E731
     assert len(items.list_equipment(items_conn, "2026-11-01", "2026-11-05", busy_ids_fn=busy)) == 1
 
 
@@ -207,6 +212,80 @@ def test_availability_needs_both_dates_in_order(items_conn):
         items.list_equipment(items_conn, "2026-11-01", None)
     with pytest.raises(ValidationError):
         items.list_equipment(items_conn, "2026-11-05", "2026-11-01")
+
+
+# ------------------------------------------------------------- projection
+def test_projection_is_idempotent(items_conn, loans_conn, eq):
+    loan = make_loan(loans_conn, eq)
+    for _ in range(3):
+        items_projection.apply_event(items_conn, "loan.created", loan)
+    assert items_projection.busy_equipment_ids(items_conn, date(2026, 11, 2), date(2026, 11, 3)) == [eq]
+
+
+def test_projection_change_and_purge(items_conn, loans_conn, eq):
+    loan = make_loan(loans_conn, eq)
+    items_projection.apply_event(items_conn, "loan.created", loan)
+    changed = loans.change_loan(loans_conn, loan["id"], {"to_date": "2026-11-07"})
+    items_projection.apply_event(items_conn, "loan.changed", changed)
+    assert items_projection.busy_equipment_ids(items_conn, date(2026, 11, 6), date(2026, 11, 7)) == [eq]
+    assert items_projection.busy_equipment_ids(items_conn, date(2026, 11, 8), date(2026, 11, 9)) == []
+    items_projection.apply_event(items_conn, "loan.purged", {"equipment_id": eq})
+    assert items_projection.busy_equipment_ids(items_conn, date(2026, 11, 2), date(2026, 11, 3)) == []
+
+
+def test_projection_rejects_unknown_event(items_conn):
+    with pytest.raises(ValueError):
+        items_projection.apply_event(items_conn, "loan.bogus", {})
+
+
+def test_projection_ready_status_and_snapshot(items_conn):
+    with pytest.raises(UpstreamError):
+        items_projection.ensure_ready(items_conn)
+    items_projection.replace_snapshot(
+        items_conn,
+        [{"loan_id": 1, "equipment_id": 10, "from_date": "2026-11-01", "to_date": "2026-11-05"}],
+    )
+    items_projection.ensure_ready(items_conn)
+    assert items_projection.busy_equipment_ids(items_conn, date(2026, 11, 2), date(2026, 11, 3)) == [10]
+    assert items_projection.status(items_conn)["busy_periods"] == 1
+    items_projection.replace_snapshot(items_conn, [])
+    assert items_projection.busy_equipment_ids(items_conn, date(2026, 11, 2), date(2026, 11, 3)) == []
+
+
+# ---------------------------------------------------------------- outbox
+def test_loan_changes_are_recorded_in_outbox(loans_conn, eq):
+    loan = make_loan(loans_conn, eq)
+    loans.change_loan(loans_conn, loan["id"], {"to_date": "2026-11-07"})
+    loans.cancel_loan(loans_conn, loan["id"])
+    loans.cancel_loan(loans_conn, loan["id"])  # idempotent: no second event
+    rows = loans_conn.execute("SELECT event_type, payload FROM outbox_event ORDER BY id").fetchall()
+    assert [row["event_type"] for row in rows] == ["loan.created", "loan.changed", "loan.cancelled"]
+    assert rows[0]["payload"]["id"] == loan["id"]
+    assert rows[1]["payload"]["to_date"] == "2026-11-07"
+    assert rows[2]["payload"]["status"] == "cancelled"
+
+
+def test_purge_records_outbox_event(loans_conn, eq):
+    loan = make_loan(loans_conn, eq)
+    loans.cancel_loan(loans_conn, loan["id"])
+    loans.purge_equipment(loans_conn, eq)
+    rows = loans_conn.execute("SELECT event_type, payload FROM outbox_event ORDER BY id").fetchall()
+    assert [row["event_type"] for row in rows] == ["loan.created", "loan.cancelled", "loan.purged"]
+    assert rows[2]["payload"] == {"equipment_id": eq}
+
+
+def test_active_periods_snapshot(loans_conn, eq):
+    loan = make_loan(loans_conn, eq)
+    assert loans.active_periods(loans_conn) == [
+        {
+            "loan_id": loan["id"],
+            "equipment_id": eq,
+            "from_date": "2026-11-01",
+            "to_date": "2026-11-05",
+        }
+    ]
+    loans.cancel_loan(loans_conn, loan["id"])
+    assert loans.active_periods(loans_conn) == []
 
 
 # ----------------------------------------------------------- deleting

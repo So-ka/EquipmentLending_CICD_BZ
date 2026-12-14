@@ -1,16 +1,17 @@
 """Items service HTTP app.
 
 Public surface (behind nginx): ``/api/v1/equipment`` and ``/api/v1/health``.
-Internal surface (never exposed by nginx): ``/internal/equipment/{id}``.
+Internal surface (never exposed by nginx): ``/internal/equipment/{id}`` and the
+projection status endpoint.
 """
 import os
 from pathlib import Path
 
 from flask import Blueprint, Flask, current_app, g, jsonify, request
 
-from services.common import db, web
+from services.common import db, messaging, web
 
-from . import clients, service
+from . import clients, projection, service
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 api = Blueprint("items_api", __name__)
@@ -25,6 +26,9 @@ def load_config(overrides=None):
         "LOANS_URL": os.environ.get("LOANS_URL", DEFAULT_LOANS_URL),
         "INTERNAL_TOKEN": os.environ.get("INTERNAL_TOKEN", "dev-internal-token"),
         "UPSTREAM_TIMEOUT": float(os.environ.get("UPSTREAM_TIMEOUT", "2")),
+        "RABBITMQ_URL": os.environ.get("RABBITMQ_URL", messaging.DEFAULT_RABBITMQ_URL),
+        "EVENTS_EXCHANGE": os.environ.get("EVENTS_EXCHANGE", messaging.DEFAULT_EXCHANGE),
+        "EVENTS_QUEUE": os.environ.get("EVENTS_QUEUE", messaging.DEFAULT_QUEUE),
     }
     config.update(overrides or {})
     return config
@@ -68,11 +72,18 @@ def health():
 # -------------------------------------------------------------- equipment
 @api.get("/api/v1/equipment")
 def equipment_list():
+    # Availability is answered from the local projection, not by a synchronous
+    # call to loans. The readiness check runs after date validation, and a cold
+    # projection fails closed (503) rather than listing everything as free.
+    def busy_ids(start, end):
+        projection.ensure_ready(g.db)
+        return projection.busy_equipment_ids(g.db, start, end)
+
     items = service.list_equipment(
         g.db,
         request.args.get("available_from"),
         request.args.get("available_to"),
-        busy_ids_fn=lambda start, end: clients.busy_equipment_ids(current_app, start, end),
+        busy_ids_fn=busy_ids,
     )
     return jsonify({"items": items, "count": len(items)})
 
@@ -103,7 +114,7 @@ def equipment_delete(equipment_id):
     service.delete_equipment(
         g.db,
         equipment_id,
-        purge_fn=lambda eid: clients.purge_loan_history(current_app, eid),
+        purge_fn=lambda eid: clients.purge_loan_history(current_app.config, eid),
     )
     return "", 204
 
@@ -113,3 +124,9 @@ def equipment_delete(equipment_id):
 @web.internal_only
 def internal_equipment(equipment_id):
     return jsonify(service.get_equipment(g.db, equipment_id))
+
+
+@api.get("/internal/health/projection")
+@web.internal_only
+def internal_projection_health():
+    return jsonify(projection.status(g.db))

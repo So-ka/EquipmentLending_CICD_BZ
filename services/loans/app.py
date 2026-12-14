@@ -1,17 +1,16 @@
 """Loans service HTTP app.
 
 Public surface (behind nginx): ``/api/v1/loans`` and ``/api/v1/health``.
-Internal surface (never exposed by nginx): active equipment ids and the
-per-equipment history purge used when an item is deleted.
+Internal surface (never exposed by nginx): the active-period snapshot used to
+bootstrap the items projection and the per-equipment history purge used when an
+item is deleted.
 """
 import os
 from pathlib import Path
 
 from flask import Blueprint, Flask, current_app, g, jsonify, request
 
-from services.common import db, web
-from services.common.dates import check_range, parse_date
-from services.common.errors import ValidationError
+from services.common import db, messaging, web
 
 from . import clients, service
 
@@ -28,6 +27,9 @@ def load_config(overrides=None):
         "ITEMS_URL": os.environ.get("ITEMS_URL", DEFAULT_ITEMS_URL),
         "INTERNAL_TOKEN": os.environ.get("INTERNAL_TOKEN", "dev-internal-token"),
         "UPSTREAM_TIMEOUT": float(os.environ.get("UPSTREAM_TIMEOUT", "2")),
+        "RABBITMQ_URL": os.environ.get("RABBITMQ_URL", messaging.DEFAULT_RABBITMQ_URL),
+        "EVENTS_EXCHANGE": os.environ.get("EVENTS_EXCHANGE", messaging.DEFAULT_EXCHANGE),
+        "EVENTS_QUEUE": os.environ.get("EVENTS_QUEUE", messaging.DEFAULT_QUEUE),
     }
     config.update(overrides or {})
     return config
@@ -104,16 +106,11 @@ def loans_cancel(loan_id):
 
 
 # --------------------------------------------------------------- internal
-@api.get("/internal/loans/active-equipment")
+@api.get("/internal/loans/active-periods")
 @web.internal_only
-def internal_active_equipment():
-    start_raw, end_raw = request.args.get("from"), request.args.get("to")
-    if not start_raw or not end_raw:
-        raise ValidationError("'from' and 'to' are required.", {"fields": ["from", "to"]})
-    start = parse_date(start_raw, "from")
-    end = parse_date(end_raw, "to")
-    check_range(start, end)
-    return jsonify({"equipment_ids": service.active_equipment_ids(g.db, start, end)})
+def internal_active_periods():
+    """Snapshot for the items read model; called once when its consumer starts."""
+    return jsonify({"items": service.active_periods(g.db)})
 
 
 @api.delete("/internal/loans/by-equipment/<int:equipment_id>")

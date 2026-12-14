@@ -3,29 +3,73 @@
 ![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg) ![Quality](https://github.com/OWNER/REPO/actions/workflows/quality.yml/badge.svg)
 <!-- replace OWNER/REPO with your GitHub path -->
 
-Equipment lending for a university lab, as a small microservice stack:
+Equipment lending for a university lab, built as a small event-driven
+microservice stack. Each service owns its data and is built from its own
+Dockerfile. Frequent loan changes travel through RabbitMQ; the few operations
+that need an immediate answer use authenticated internal HTTP.
+
+## Architecture
 
 ```
 browser ──▶ nginx gateway ──▶ items service ──▶ PostgreSQL (items)
-               │  static SPA        ▲
-               │  /api/v1/equipment │ internal calls (X-Internal-Token)
-               └──▶ loans service ───┘
-                       │
-                       └──▶ PostgreSQL (loans)
+               │  static SPA        │  busy_period read model
+               │  /api/v1/equipment │        ▲
+               └──▶ loans service    │        │ loan.* events
+                       │             │        │
+                       ├──▶ PostgreSQL (loans) ──▶ loans-publisher ──▶ RabbitMQ
+                       │                                                   │
+                       └─────── HTTP snapshot ◀── items-consumer ◀─────────┘
 ```
 
-* **gateway** — nginx. Serves the static single-page app and the API docs, and
-  proxies `/api/v1/equipment*` and `/api/v1/health` to the items service,
-  `/api/v1/loans*` to the loans service. It contains no business logic.
-* **items service** — Flask + psycopg 3. Owns the equipment catalogue and asks
-  the loans service which items are busy.
-* **loans service** — Flask + psycopg 3. Owns loans and the double-booking
-  invariant, and asks the items service whether an item exists.
-* Each service has **its own PostgreSQL database**. No shared tables, no
-  cross-database queries, no ORM.
+### Services and boundaries
+
+| Component | Responsibility | Data it owns |
+|---|---|---|
+| **gateway** | nginx edge: serves the static SPA and API docs, proxies `/api/v1/equipment*` and `/api/v1/health` to items, `/api/v1/loans*` to loans, blocks `/internal/*`. No business logic. | none |
+| **items service** | Equipment catalogue (create/read/update/delete) and availability queries. Serves availability from a local projection, not from a synchronous loans call. | `equipment`, `busy_period`, `projection_state` in the **items** database |
+| **items-consumer** | Same image as items, separate process. Declares the durable queue, bootstraps the projection from a snapshot, then applies `loan.*` events. | writes the items read model |
+| **loans service** | Loan lifecycle and the double-booking invariant. Checks that the equipment exists before accepting a loan. Records every change in a transactional outbox. | `loan`, `outbox_event` in the **loans** database |
+| **loans-publisher** | Same image as loans, separate process. Publishes unpublished outbox rows to RabbitMQ with publisher confirms, then marks them as sent. | writes `outbox_event.published_at` |
+| **rabbitmq** | Durable topic exchange `lending.events`; durable queue `items.loan-events` bound with `loan.*`. | — |
+
+Physical boundaries:
+
+* Each service has **its own PostgreSQL database** and its own `DATABASE_URL`.
+  There are no shared tables, no cross-database queries and no ORM.
+* Each service has **its own Dockerfile**: `services/items/Dockerfile`,
+  `services/loans/Dockerfile`; the test runner has `tests/Dockerfile`. Each
+  application image copies only `services/common` and that service's package.
 * Internal endpoints under `/internal/*` require `X-Internal-Token` and are
-  blocked at nginx. Cross-service calls use short timeouts and **fail closed**
-  (a dependency outage returns `503`, never a guessed answer).
+  blocked at nginx.
+
+### Communication
+
+**Synchronous HTTP — only for rare operations.** Calls use a 2-second timeout
+(`UPSTREAM_TIMEOUT`) and fail closed with `503 service_unavailable`; they never
+guess an answer.
+
+| Caller → callee | When | Failure behaviour |
+|---|---|---|
+| loans → items `GET /internal/equipment/{id}` | Creating a loan (one existence check) | Loan creation returns `503`; nothing is written |
+| items → loans `DELETE /internal/loans/by-equipment/{id}` | Deleting equipment (history purge) | Delete returns `503`; the item stays in place. `409` if a loan is still active |
+| items-consumer → loans `GET /internal/loans/active-periods` | Consumer start-up snapshot | Retries after 5 s; availability stays failed closed until a snapshot arrives |
+
+**Asynchronous events — for frequent loan changes.** Every committed loan
+change appends an `outbox_event` in the *same database transaction*. The
+publisher forwards rows to RabbitMQ and only then marks them published, so a
+broker outage delays events but never loses a committed change. Messages are
+persistent, published with confirms and `mandatory=True`; delivery is
+at-least-once. The consumer applies events idempotently (`UPSERT` on `loan_id`)
+and deletes the projection row on `loan.cancelled` or `loan.purged`.
+
+Consequences:
+
+* A loan can be created/changed/cancelled while RabbitMQ is down. The API write
+  succeeds; availability becomes stale until the publisher catches up.
+* A cold projection (new volume, consumer never ran) makes availability return
+  `503`, rather than pretending that every item is free.
+* The web API processes do not need a RabbitMQ connection. Only the two worker
+  processes do, which is why the unit tests run without a broker.
 
 **Web address (Docker Compose): http://localhost:8000**
 
@@ -35,9 +79,10 @@ browser ──▶ nginx gateway ──▶ items service ──▶ PostgreSQL (it
 | REST API base | http://localhost:8000/api/v1 |
 | Interactive API docs (Swagger UI from a CDN) | http://localhost:8000/api/v1/docs |
 | OpenAPI spec | http://localhost:8000/api/v1/openapi.yaml |
+| RabbitMQ management UI | http://localhost:15672 (`lending` / `lending` by default) |
 
-The public URLs, payloads and status codes are the same as in Checkpoint 3;
-only a documented `503 service_unavailable` is new.
+The public URLs, payloads and status codes are unchanged from Checkpoint 3;
+the documented `503 service_unavailable` is still the only new failure mode.
 
 ## Commands (from a fresh checkout)
 
@@ -46,9 +91,10 @@ Requires Docker with the Compose plugin. `make` is convenient but optional.
 ```bash
 git clone <your-repo-url> equipment-lending && cd equipment-lending
 
-make up      # build + start everything, waits until healthy -> http://localhost:8000
-make down    # stop and remove the containers (both databases are kept)
-make test    # run the test suite in Docker against an isolated PostgreSQL
+make up          # build + start everything, waits until healthy -> http://localhost:8000
+make down        # stop and remove the containers (all data volumes are kept)
+make test        # run the test suite in Docker against an isolated PostgreSQL
+make logs        # follow all application, worker and broker logs
 ```
 
 Without `make`:
@@ -57,20 +103,32 @@ Without `make`:
 docker compose up --build -d --wait          # start
 docker compose down                          # stop
 docker compose run --rm --build tests        # tests (uses the "test" profile)
+docker compose build items                   # build one service image only
+docker compose build loans
 ```
 
-Other helpers: `make logs`, `make reset` (**deletes both database volumes**),
-`make test-db` + `make test-local` (pytest in `.venv` against `localhost:55432`).
+Other helpers: `make build-items`, `make build-loans`, `make reset`
+(**deletes all database and RabbitMQ volumes**), `make test-db` +
+`make test-local` (pytest in `.venv` against `localhost:55432`).
 
 Optional `.env` overrides: `ITEMS_DB_PASSWORD`, `LOANS_DB_PASSWORD`,
-`INTERNAL_TOKEN` (defaults are development-only).
+`RABBITMQ_PASSWORD`, `INTERNAL_TOKEN` (defaults are development-only).
 
 ## Data persistence
 
-Each service has a named volume: `items-data` and `loans-data`. They survive
-`make down`/`make up`, rebuilds and container removal; only
+Each component has a named volume:
+
+* `items-data` and `loans-data` — the two PostgreSQL databases;
+* `rabbitmq-data` — the durable exchange/queue and undelivered messages.
+
+They survive `make down`/`make up`, rebuilds and container removal; only
 `docker compose down -v` / `make reset` deletes them. The test stack uses a
 separate, throw-away `test-db` container and never touches development data.
+
+The availability projection is derived data: on start-up the consumer replaces
+it with a snapshot from the loans service, then resumes consuming. Deleting the
+items volume therefore does not delete loans, but availability stays `503`
+until the consumer has synchronised.
 
 There is no automatic import of the old SQLite database: the services use
 PostgreSQL schemas. Create data through the SPA or the API.
@@ -98,11 +156,11 @@ Full details, parameters, examples and error responses are in
 
 | Method & URL | Routed to | Purpose | Success |
 |---|---|---|---|
-| `GET /api/v1/equipment[?available_from=&available_to=]` | items | List (optionally only free in range) | 200 |
+| `GET /api/v1/equipment[?available_from=&available_to=]` | items | List (optionally only free in range, from the local projection) | 200 |
 | `POST /api/v1/equipment` | items | Add | 201 + `Location` |
 | `GET /api/v1/equipment/{id}` | items | Read | 200 |
 | `PATCH /api/v1/equipment/{id}` | items | Update name/description | 200 |
-| `DELETE /api/v1/equipment/{id}` | items | Remove (purges cancelled history) | 204 |
+| `DELETE /api/v1/equipment/{id}` | items | Remove (purges cancelled history via loans) | 204 |
 | `GET /api/v1/loans[?equipment_id=&status=]` | loans | List | 200 |
 | `POST /api/v1/loans` | loans | Create (checks the item exists) | 201 + `Location` |
 | `GET /api/v1/loans/{id}` | loans | Read | 200 |
@@ -110,9 +168,18 @@ Full details, parameters, examples and error responses are in
 | `POST /api/v1/loans/{id}/cancel` | loans | Cancel (idempotent) | 200 |
 | `GET /api/v1/health` | items | Health check (items DB) | 200 |
 
+Internal, token-protected endpoints (never proxied by nginx):
+
+| Method & URL | Service | Purpose |
+|---|---|---|
+| `GET /internal/equipment/{id}` | items | Existence/read check used by loans |
+| `GET /internal/health/projection` | items | Projection state and busy-period count |
+| `GET /internal/loans/active-periods` | loans | Snapshot used to bootstrap the projection |
+| `DELETE /internal/loans/by-equipment/{id}` | loans | Purge cancelled history when an item is deleted |
+
 Errors always look like `{"error": {"code", "message", "details"}}` with status
-400 (validation), 404, 405, 409 (conflict), 415, 500 or 503 (dependency
-unreachable).
+400 (validation), 404, 405, 409 (conflict), 415, 500 or 503 (dependency or
+projection unavailable).
 
 ```bash
 curl -X POST localhost:8000/api/v1/equipment -H 'Content-Type: application/json' \
@@ -132,31 +199,50 @@ curl -X POST localhost:8000/api/v1/loans/1/cancel
   PostgreSQL **exclusion constraint** (`btree_gist` + `daterange(..., '[]')`,
   filtered to `status = 'active'`), so concurrent requests cannot both win.
   Cancelled loans never conflict.
-* Only active loans can be changed; cancelling twice is harmless.
+* Only active loans can be changed; cancelling twice is harmless and records
+  only one `loan.cancelled` event.
 * Equipment with active loans cannot be removed (409). Cancelled loans are
   removed together with the equipment. The purge is protected by a
-  per-equipment advisory lock; a very narrow race remains documented below.
+  per-equipment advisory lock; a very narrow cross-service race remains
+  documented below.
 * Equipment name is required (max 100 chars); description max 500.
-* Availability is computed from the loans database; if the loans service is
-  unreachable the request fails with 503 instead of listing everything as free.
+* Availability is answered from the items service's **local projection** of
+  active loan periods. If that projection has never been synchronised, the
+  request fails with `503` instead of listing everything as free.
 
-### Known limitation
+### Consistency and known limitations
 
-Deleting an item purges its loans, then deletes the row in the items database.
-Those are two databases, so a loan created in the tiny window between the two
-steps could survive with a dangling `equipment_id`. Avoiding this completely
-would need a saga/outbox or a single database; the window is kept short and
-documented deliberately.
+The availability read model is **eventually consistent**: a loan created or
+cancelled is visible in the loans API immediately, while availability may take
+a moment (publisher poll interval + consumer) to reflect it. This is the
+trade-off for not calling loans on every availability request. Clients that
+need a strict answer immediately after a write should re-read through the
+loans API.
+
+Deleting an item is still a two-step cross-service workflow: the loans service
+purges the item's history, then the items service deletes the equipment row.
+A loan created in the tiny window between the two steps could survive with a
+dangling `equipment_id`. Removing this race would need a saga/tombstone or
+moving both pieces of data into one database; the window is kept short,
+protected by a per-equipment advisory lock inside loans, and documented
+deliberately.
 
 ## Tests
 
 The suite runs against **real PostgreSQL** over real HTTP: `tests/conftest.py`
 starts both Flask apps in threaded Werkzeug servers, each connected to its own
-database, and auto-creates the test databases.
+database, and auto-creates the test databases. RabbitMQ is not required: the
+`ProjectingClient` used by API tests drains the loans outbox and applies each
+event to the items projection after the HTTP request, simulating the broker
+hop. `tests/test_messaging.py` tests the publisher, consumer callback and
+topology with a fake channel against real PostgreSQL.
 
-* `tests/test_services.py` — rules, real SQL, exclusion constraint, concurrency.
+* `tests/test_services.py` — rules, real SQL, exclusion constraint, concurrency,
+  outbox events, projection idempotency and snapshot replacement.
 * `tests/test_api.py` — URLs, methods, status codes, JSON, fail-closed paths,
-  internal-token protection.
+  internal-token protection, availability from the projection.
+* `tests/test_messaging.py` — outbox publishing/rollback, event application,
+  ack/nack behaviour and snapshot bootstrap.
 * `tests/test_cli.py` — the CLI as an HTTP client.
 * `tests/test_openapi.py` — spec validity and that nginx/services expose exactly
   the documented public surface.
@@ -196,10 +282,14 @@ python -m pytest --cov                     # coverage, fails under 90 % (see .co
 * GitHub: the run page's *Summary* shows a test-result table and a coverage table; lint findings appear as inline annotations; `junit-report` and `coverage-report` (HTML) are downloadable artifacts; the README badges show pass/fail.
 * GitLab: the pipeline's *Tests* tab (JUnit), coverage % on the `coverage` job, code-quality report, `htmlcov` artifact.
 
-The Docker job runs the tests in the `test` image, starts the whole stack with
-Compose, drives the real HTTP API through nginx with `scripts/smoke.py`
-(including availability via the loans service), then restarts the stack to
-prove both PostgreSQL volumes survived.
+The Docker job builds the `tests` image (which uses `tests/Dockerfile`), runs
+the tests, starts the whole stack with Compose, and drives the real HTTP API
+through nginx with `scripts/smoke.py`. The smoke test waits for the
+asynchronous projection: it checks that a new loan makes the item unavailable,
+that cancelling makes it available again, and that a second active loan is
+still visible after a restart. It then restarts the stack and checks that the
+two PostgreSQL databases survived; the availability projection can always be
+rebuilt from the loans snapshot, even if the queue is lost.
 
 ### Publishing and demonstrating (what to do once)
 
@@ -251,19 +341,25 @@ python lending.py loan list
 Environment: `LENDING_API` (default `http://localhost:8000/api/v1`), or
 `LENDING_ITEMS_API` / `LENDING_LOANS_API` to bypass the gateway.
 
+## Code review
+
+`CODE_REVIEW.md` answers the course's code-review questions with concrete
+evidence from this repository: service boundaries, communication and failure
+modes, data ownership, and independence. It also explains which problems the
+event-driven redesign solved and which trade-offs remain.
+
 ## Layout
 
 ```
-gateway/            nginx.conf, Dockerfile, static SPA, docs, openapi.yaml
-services/common/    errors, dates, PostgreSQL helpers, HTTP client, web helpers
-services/items/     equipment schema, rules, internal client, Flask app, wsgi
-services/loans/     loans schema (exclusion constraint), rules, client, Flask app
-lending.py          CLI over the public REST API
-db/test-init.sql    creates the second database in the test container
-tests/              pytest suite (real HTTP + real PostgreSQL)
-Dockerfile          stages: base, items, loans, test
-docker-compose.yml  gateway, two services, two databases, test profile
-.github/workflows/  ci.yml, quality.yml      .gitlab-ci.yml
-scripts/            smoke.py (Compose end-to-end), junit_summary.py
-Makefile, requirements*.txt, .coveragerc, ruff.toml
+gateway/                 nginx.conf, Dockerfile, static SPA, docs, openapi.yaml
+services/common/         errors, dates, PostgreSQL helpers, HTTP client, messaging
+services/items/          equipment schema/rules, app, projection, consumer, Dockerfile
+services/loans/          loans schema/rules, app, outbox publisher, Dockerfile
+tests/                   pytest suite (real HTTP + real PostgreSQL) + Dockerfile
+scripts/                 smoke.py (Compose end-to-end), junit_summary.py
+lending.py               CLI over the public REST API
+db/test-init.sql         creates the second database in the test container
+docker-compose.yml       gateway, services, workers, RabbitMQ, two databases
+.github/workflows/       ci.yml, quality.yml        .gitlab-ci.yml
+Makefile, requirements*.txt, .coveragerc, ruff.toml, CODE_REVIEW.md
 ```

@@ -28,7 +28,7 @@ class Client:
         self.loans_url = loans_url.rstrip("/")
 
     def _base(self, path):
-        if path.startswith("/api/v1/loans"):
+        if path.startswith("/api/v1/loans") or path.startswith("/internal/loans"):
             return self.loans_url
         return self.items_url
 

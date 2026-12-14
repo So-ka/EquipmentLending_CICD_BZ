@@ -1,7 +1,9 @@
 """Test fixtures: two real services over HTTP, each with its own database.
 
 PostgreSQL is required because the double-booking rule is a PostgreSQL
-exclusion constraint. Run the suite with:
+exclusion constraint. The RabbitMQ hop is simulated in-process: after every
+request the test client drains the loans outbox into the items projection with
+the same ``apply_event`` function the consumer uses. Run the suite with:
 
     docker compose run --rm --build tests
 
@@ -19,6 +21,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from werkzeug.serving import WSGIRequestHandler, make_server
 
+from services.items import projection as items_projection
 from services.items.app import create_app as create_items_app
 from services.loans.app import create_app as create_loans_app
 
@@ -56,6 +59,32 @@ def _ensure_database(dsn):
             f"LOANS_DATABASE_URL).\n\n{exc}",
             returncode=1,
         )
+
+
+def drain_outbox():
+    """Simulate the RabbitMQ hop: move unpublished outbox rows into the projection."""
+    with psycopg.connect(LOANS_DSN, row_factory=dict_row) as loans_conn, psycopg.connect(
+        ITEMS_DSN, row_factory=dict_row
+    ) as items_conn:
+        rows = loans_conn.execute(
+            "SELECT id, event_type, payload FROM outbox_event "
+            "WHERE published_at IS NULL ORDER BY id"
+        ).fetchall()
+        for row in rows:
+            items_projection.apply_event(items_conn, row["event_type"], row["payload"])
+            loans_conn.execute(
+                "UPDATE outbox_event SET published_at = now() WHERE id = %s", (row["id"],)
+            )
+        loans_conn.commit()
+
+
+class ProjectingClient(Client):
+    """HTTP client that drains the outbox after each request, as the broker would."""
+
+    def request(self, *args, **kwargs):
+        response = super().request(*args, **kwargs)
+        drain_outbox()
+        return response
 
 
 @pytest.fixture(scope="session")
@@ -101,7 +130,7 @@ def stack():
             "loans": loans_url,
             "items_app": items_app,
             "loans_app": loans_app,
-            "client": Client(items_url, loans_url),
+            "client": ProjectingClient(items_url, loans_url),
         },
     )
 
@@ -112,9 +141,9 @@ def stack():
 @pytest.fixture(autouse=True)
 def clean_databases(stack):
     with psycopg.connect(ITEMS_DSN) as conn:
-        conn.execute("TRUNCATE equipment RESTART IDENTITY CASCADE")
+        conn.execute("TRUNCATE equipment, busy_period, projection_state RESTART IDENTITY CASCADE")
     with psycopg.connect(LOANS_DSN) as conn:
-        conn.execute("TRUNCATE loan RESTART IDENTITY CASCADE")
+        conn.execute("TRUNCATE loan, outbox_event RESTART IDENTITY CASCADE")
     yield
 
 

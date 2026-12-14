@@ -3,3 +3,22 @@ CREATE TABLE IF NOT EXISTS equipment (
     name        text NOT NULL,
     description text
 );
+
+-- Local read model of the loans service, fed only by the RabbitMQ consumer.
+-- The items API reads it to answer availability queries without calling the
+-- loans service on the request path. It is derived data, owned by items.
+CREATE TABLE IF NOT EXISTS busy_period (
+    loan_id      integer PRIMARY KEY,
+    equipment_id integer NOT NULL,
+    from_date    date NOT NULL,
+    to_date      date NOT NULL,
+    CONSTRAINT busy_period_date_order CHECK (from_date <= to_date)
+);
+
+CREATE INDEX IF NOT EXISTS busy_period_equipment_idx ON busy_period (equipment_id);
+CREATE INDEX IF NOT EXISTS busy_period_dates_idx ON busy_period (from_date, to_date);
+
+CREATE TABLE IF NOT EXISTS projection_state (
+    key   text PRIMARY KEY,
+    value text NOT NULL
+);

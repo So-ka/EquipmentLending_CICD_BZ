@@ -4,12 +4,19 @@ x-internal: &internal
   INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
   UPSTREAM_TIMEOUT: "2"
 
+x-messaging: &messaging
+  INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
+  UPSTREAM_TIMEOUT: "2"
+  RABBITMQ_URL: amqp://lending:${RABBITMQ_PASSWORD:-lending}@rabbitmq:5672/%2F
+  EVENTS_EXCHANGE: lending.events
+  EVENTS_QUEUE: items.loan-events
+
 services:
   # ------------------------------------------------------------------ edge
   gateway:
     build: ./gateway
     ports:
-      - "8000:80"            # the only published port: http://localhost:8000
+      - "8000:80"            # the only published application port
     depends_on:
       items:
         condition: service_healthy
@@ -21,13 +28,37 @@ services:
   items:
     build:
       context: .
-      target: items
+      dockerfile: services/items/Dockerfile
+    image: equipment-lending-items
     environment:
       <<: *internal
       DATABASE_URL: postgresql://items:${ITEMS_DB_PASSWORD:-items}@items-db:5432/items
       LOANS_URL: http://loans:8000
     depends_on:
       items-db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Same image, different process: consumes loan.* events and maintains the
+  # busy_period read model in the items database.
+  items-consumer:
+    build:
+      context: .
+      dockerfile: services/items/Dockerfile
+    image: equipment-lending-items
+    command: ["python", "-m", "services.items.consumer"]
+    healthcheck:
+      disable: true
+    environment:
+      <<: *messaging
+      DATABASE_URL: postgresql://items:${ITEMS_DB_PASSWORD:-items}@items-db:5432/items
+      LOANS_URL: http://loans:8000
+    depends_on:
+      items-db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      loans:
         condition: service_healthy
     restart: unless-stopped
 
@@ -50,13 +81,33 @@ services:
   loans:
     build:
       context: .
-      target: loans
+      dockerfile: services/loans/Dockerfile
+    image: equipment-lending-loans
     environment:
       <<: *internal
       DATABASE_URL: postgresql://loans:${LOANS_DB_PASSWORD:-loans}@loans-db:5432/loans
       ITEMS_URL: http://items:8000
     depends_on:
       loans-db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Same image, different process: forwards the transactional outbox to RabbitMQ.
+  loans-publisher:
+    build:
+      context: .
+      dockerfile: services/loans/Dockerfile
+    image: equipment-lending-loans
+    command: ["python", "-m", "services.loans.publisher"]
+    healthcheck:
+      disable: true
+    environment:
+      <<: *messaging
+      DATABASE_URL: postgresql://loans:${LOANS_DB_PASSWORD:-loans}@loans-db:5432/loans
+    depends_on:
+      loans-db:
+        condition: service_healthy
+      rabbitmq:
         condition: service_healthy
     restart: unless-stopped
 
@@ -73,6 +124,23 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
+    restart: unless-stopped
+
+  # ------------------------------------------------------------ messaging
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: lending
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-lending}
+    ports:
+      - "15672:15672"        # management UI: http://localhost:15672
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
     restart: unless-stopped
 
   # ------------------------------------------------------------- tests
@@ -98,7 +166,7 @@ services:
   tests:
     build:
       context: .
-      target: test
+      dockerfile: tests/Dockerfile
     profiles: ["test"]
     environment:
       ITEMS_DATABASE_URL: postgresql://lending:lending@test-db:5432/items_test
@@ -111,3 +179,4 @@ services:
 volumes:
   items-data:
   loans-data:
+  rabbitmq-data:

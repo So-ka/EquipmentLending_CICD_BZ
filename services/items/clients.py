@@ -1,30 +1,36 @@
-"""Internal calls from the items service to the loans service."""
+"""Internal calls from the items service to the loans service.
+
+Only *rare* operations use HTTP: purging an item's history when it is deleted,
+and the one-shot snapshot that bootstraps the availability projection. Frequent
+loan changes travel through RabbitMQ instead (see ``services/loans/publisher``
+and ``services/items/consumer``).
+"""
 from services.common.errors import ConflictError, UpstreamError
 from services.common.http import Upstream, error_details
 
 
-def _client(app):
+def _client(config):
     return Upstream(
         "loans",
-        app.config["LOANS_URL"],
-        app.config["INTERNAL_TOKEN"],
-        app.config["UPSTREAM_TIMEOUT"],
+        config["LOANS_URL"],
+        config["INTERNAL_TOKEN"],
+        config["UPSTREAM_TIMEOUT"],
     )
 
 
-def busy_equipment_ids(app, start, end):
-    """Equipment booked by an active loan overlapping ``[start, end]``."""
-    status, body = _client(app).call(
-        "GET", f"/internal/loans/active-equipment?from={start.isoformat()}&to={end.isoformat()}"
-    )
+def fetch_active_periods(config):
+    """Snapshot of active loan periods for the projection bootstrap."""
+    status, body = _client(config).call("GET", "/internal/loans/active-periods")
     if status != 200 or not isinstance(body, dict):
         raise UpstreamError("The loans service is unavailable.", {"service": "loans"})
-    return set(body.get("equipment_ids") or [])
+    return body.get("items") or []
 
 
-def purge_loan_history(app, equipment_id):
+def purge_loan_history(config, equipment_id):
     """Delete every loan of this item, refusing while any loan is still active."""
-    status, body = _client(app).call("DELETE", f"/internal/loans/by-equipment/{equipment_id}")
+    status, body = _client(config).call(
+        "DELETE", f"/internal/loans/by-equipment/{equipment_id}"
+    )
     if status == 204:
         return
     if status == 409:

@@ -47,8 +47,9 @@ def list_equipment(conn, available_from=None, available_to=None, busy_ids_fn=Non
     """All equipment; if both dates are given, only items with no active loan
     overlapping that range. Giving just one of them is an error.
 
-    ``busy_ids_fn`` is the only bridge to the loans service. It is injected so
-    the rule can be unit-tested without HTTP.
+    ``busy_ids_fn`` is the only bridge to the availability source (the local
+    projection in production). It is injected so the rule can be unit-tested
+    without a database or HTTP.
     """
     if (available_from is None) != (available_to is None):
         raise ValidationError(
@@ -101,11 +102,13 @@ def delete_equipment(conn, equipment_id, purge_fn=None):
     removed together with the equipment.
 
     ``purge_fn`` asks the loans service to remove that item's history. It is
-    injected so the rule stays testable, and it runs before the row is deleted
-    so a failed purge leaves the item in place.
+    injected so the rule stays testable, and it runs before the rows are
+    deleted so a failed purge leaves the item in place. The local projection
+    rows are deleted in the same transaction as the equipment row.
     """
     get_equipment(conn, equipment_id)
     if purge_fn is not None:
         purge_fn(equipment_id)
+    conn.execute("DELETE FROM busy_period WHERE equipment_id = %s", (equipment_id,))
     conn.execute("DELETE FROM equipment WHERE id = %s", (equipment_id,))
     conn.commit()

@@ -3,8 +3,13 @@
 The overlap check is a PostgreSQL exclusion constraint (``loan_no_overlap``),
 so two concurrent requests cannot both win. The friendly pre-check only exists
 to return a useful ``conflicting_loan_id`` in the error details.
+
+Every committed change also appends an ``outbox_event`` in the same database
+transaction. The publisher process forwards those rows to RabbitMQ, so a
+committed change is never lost when the broker is temporarily unavailable.
 """
 import psycopg
+from psycopg.types.json import Jsonb
 
 from services.common.dates import check_range, parse_date
 from services.common.errors import ConflictError, NotFoundError, ValidationError
@@ -28,6 +33,14 @@ def _loan(row):
         "to_date": _iso(row["to_date"]),
         "status": row["status"],
     }
+
+
+def _record_event(conn, event_type, payload):
+    """Append one event to the transactional outbox (same transaction)."""
+    conn.execute(
+        "INSERT INTO outbox_event (event_type, payload) VALUES (%s, %s)",
+        (event_type, Jsonb(payload)),
+    )
 
 
 def get_loan(conn, loan_id):
@@ -107,7 +120,9 @@ def create_loan(conn, equipment_id, from_date, to_date, ensure_equipment=None):
                 f"Equipment {equipment_id} is already loaned in that range.",
                 {"equipment_id": equipment_id},
             ) from None
-    return _loan(row)
+        loan = _loan(row)
+        _record_event(conn, "loan.created", loan)
+    return loan
 
 
 def change_loan(conn, loan_id, fields):
@@ -132,10 +147,11 @@ def change_loan(conn, loan_id, fields):
             raise _conflict_error(conflict, loan["equipment_id"])
         try:
             with conn.transaction():
-                conn.execute(
-                    "UPDATE loan SET from_date = %s, to_date = %s WHERE id = %s",
+                row = conn.execute(
+                    "UPDATE loan SET from_date = %s, to_date = %s WHERE id = %s RETURNING "
+                    + _COLUMNS,
                     (start, end, loan_id),
-                )
+                ).fetchone()
         except psycopg.errors.ExclusionViolation:
             conflict = _find_conflict(
                 conn, loan["equipment_id"], start, end, exclude_loan_id=loan_id
@@ -146,28 +162,46 @@ def change_loan(conn, loan_id, fields):
                 f"Equipment {loan['equipment_id']} is already loaned in that range.",
                 {"equipment_id": loan["equipment_id"]},
             ) from None
-    return get_loan(conn, loan_id)
+        updated = _loan(row)
+        _record_event(conn, "loan.changed", updated)
+    return updated
 
 
 def cancel_loan(conn, loan_id):
-    """Idempotent: cancelling an already-cancelled loan is a no-op."""
-    get_loan(conn, loan_id)
-    conn.execute("UPDATE loan SET status = 'cancelled' WHERE id = %s", (loan_id,))
-    conn.commit()
-    return get_loan(conn, loan_id)
+    """Idempotent: cancelling an already-cancelled loan is a no-op.
+
+    Only the first call records an event, so the projection does not receive
+    duplicate ``loan.cancelled`` messages.
+    """
+    with conn.transaction():
+        loan = get_loan(conn, loan_id)
+        if loan["status"] != "active":
+            return loan
+        row = conn.execute(
+            "UPDATE loan SET status = 'cancelled' WHERE id = %s RETURNING " + _COLUMNS,
+            (loan_id,),
+        ).fetchone()
+        cancelled = _loan(row)
+        _record_event(conn, "loan.cancelled", cancelled)
+    return cancelled
 
 
 # ------------------------------------------------------------ maintenance
-def active_equipment_ids(conn, from_d, to_d):
-    """Item ids with an active loan overlapping ``[from_d, to_d]``."""
+def active_periods(conn):
+    """All active loan periods, used to bootstrap the items projection."""
     rows = conn.execute(
-        "SELECT DISTINCT equipment_id FROM loan "
-        "WHERE status = 'active' "
-        "AND daterange(from_date, to_date, '[]') && daterange(%s, %s, '[]') "
-        "ORDER BY equipment_id",
-        (from_d, to_d),
+        "SELECT id AS loan_id, equipment_id, from_date, to_date FROM loan "
+        "WHERE status = 'active' ORDER BY id"
     ).fetchall()
-    return [row["equipment_id"] for row in rows]
+    return [
+        {
+            "loan_id": row["loan_id"],
+            "equipment_id": row["equipment_id"],
+            "from_date": _iso(row["from_date"]),
+            "to_date": _iso(row["to_date"]),
+        }
+        for row in rows
+    ]
 
 
 def purge_equipment(conn, equipment_id):
@@ -184,3 +218,4 @@ def purge_equipment(conn, equipment_id):
                 {"active_loan_ids": [row["id"] for row in rows]},
             )
         conn.execute("DELETE FROM loan WHERE equipment_id = %s", (equipment_id,))
+        _record_event(conn, "loan.purged", {"equipment_id": equipment_id})
