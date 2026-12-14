@@ -21,6 +21,9 @@ browser ──▶ nginx gateway ──▶ items service ──▶ PostgreSQL (it
                        └─────── HTTP snapshot ◀── items-consumer ◀─────────┘
 ```
 
+All four application processes export OpenTelemetry spans to Jaeger over
+OTLP/HTTP; see **Distributed tracing — Jaeger** below.
+
 ### Services and boundaries
 
 | Component | Responsibility | Data it owns |
@@ -31,6 +34,7 @@ browser ──▶ nginx gateway ──▶ items service ──▶ PostgreSQL (it
 | **loans service** | Loan lifecycle and the double-booking invariant. Checks that the equipment exists before accepting a loan. Records every change in a transactional outbox. | `loan`, `outbox_event` in the **loans** database |
 | **loans-publisher** | Same image as loans, separate process. Publishes unpublished outbox rows to RabbitMQ with publisher confirms, then marks them as sent. | writes `outbox_event.published_at` |
 | **rabbitmq** | Durable topic exchange `lending.events`; durable queue `items.loan-events` bound with `loan.*`. | — |
+| **jaeger** | All-in-one OpenTelemetry trace backend and UI. Receives spans over OTLP/HTTP. | in-memory traces (development) |
 
 Physical boundaries:
 
@@ -80,6 +84,63 @@ Consequences:
 | Interactive API docs (Swagger UI from a CDN) | http://localhost:8000/api/v1/docs |
 | OpenAPI spec | http://localhost:8000/api/v1/openapi.yaml |
 | RabbitMQ management UI | http://localhost:15672 (`lending` / `lending` by default) |
+| Jaeger trace UI | http://localhost:16686 |
+
+### Distributed tracing — Jaeger (Checkpoint 7)
+
+All application processes use the OpenTelemetry SDK and export spans over
+OTLP/HTTP to the `jaeger` container (`http://jaeger:4318`). The nginx gateway
+is not instrumented itself, but it forwards `traceparent` and `tracestate`
+headers from instrumented callers.
+
+What the trace covers:
+
+* **HTTP server spans** — every Flask request (public and internal) with method,
+  route, status code and service name. The response carries `X-Trace-Id`, which
+  makes a request easy to find in Jaeger.
+* **HTTP client spans** — every `services/common/http.py` call, with the W3C
+  context injected into the outgoing headers. A `loans → items` existence check
+  therefore appears as a child of the loans request, with the items server span
+  as its child.
+* **Asynchronous events** — the current `traceparent` is stored in
+  `outbox_event` in the same transaction as the loan change. The publisher
+  creates a `PRODUCER` span and puts the context in the RabbitMQ message
+  headers; the items consumer creates a `CONSUMER` span as its child. One
+  loan creation is thus one trace across **loans, items, loans-publisher and
+  items-consumer**, even though the last hop is asynchronous.
+* **Projection bootstrap** — the consumer's start-up snapshot has its own span
+  and continues into the loans service.
+
+Generate a fresh trace and verify it end to end:
+
+```powershell
+.venv\Scripts\python.exe scripts\trace_check.py
+# or, on macOS/Linux:
+python3 scripts/trace_check.py
+```
+
+The script creates a temporary equipment item and loan through the gateway,
+reads the `X-Trace-Id` response header, waits for Jaeger to show all four
+services, prints the span tree and removes the fixture. Example output:
+
+```text
+trace 4ceecc09eddec0e910919fa1bb14b227
+services equipment-lending-items, equipment-lending-items-consumer,
+         equipment-lending-loans, equipment-lending-loans-publisher
+  equipment-lending-loans            POST /api/v1/loans
+  equipment-lending-loans            GET http://items:8000/internal/equipment/3
+  equipment-lending-items            GET /internal/equipment/<int:equipment_id>
+  equipment-lending-loans-publisher  publish loan.created
+  equipment-lending-items-consumer   process loan.created
+Jaeger UI: http://localhost:16686/trace/4ceecc09eddec0e910919fa1bb14b227
+```
+
+Open the printed URL, or browse http://localhost:16686 and select a service
+such as `equipment-lending-loans`. Spans are exported in about one-second
+batches. The all-in-one Jaeger container stores traces in memory, so restarting
+it clears trace history; this does not affect application data. Tracing is
+disabled when `OTEL_EXPORTER_OTLP_ENDPOINT` is empty, which is how the unit
+suite runs without a collector.
 
 The public URLs, payloads and status codes are unchanged from Checkpoint 3;
 the documented `503 service_unavailable` is still the only new failure mode.
@@ -95,6 +156,7 @@ make up          # build + start everything, waits until healthy -> http://local
 make down        # stop and remove the containers (all data volumes are kept)
 make test        # run the test suite in Docker against an isolated PostgreSQL
 make logs        # follow all application, worker and broker logs
+make trace       # create a loan and print its multi-service Jaeger trace
 ```
 
 Without `make`:
@@ -120,6 +182,10 @@ Each component has a named volume:
 
 * `items-data` and `loans-data` — the two PostgreSQL databases;
 * `rabbitmq-data` — the durable exchange/queue and undelivered messages.
+
+Jaeger all-in-one intentionally has **no volume**: traces live in memory for the
+life of the container. This keeps the demo lightweight and prevents unbounded
+trace storage; restarting Jaeger does not affect application data.
 
 They survive `make down`/`make up`, rebuilds and container removal; only
 `docker compose down -v` / `make reset` deletes them. The test stack uses a
@@ -243,6 +309,8 @@ topology with a fake channel against real PostgreSQL.
   internal-token protection, availability from the projection.
 * `tests/test_messaging.py` — outbox publishing/rollback, event application,
   ack/nack behaviour and snapshot bootstrap.
+* `tests/test_tracing.py` — trace continuation through the outbox and RabbitMQ,
+  plus W3C context propagation over a real HTTP call between two Flask apps.
 * `tests/test_cli.py` — the CLI as an HTTP client.
 * `tests/test_openapi.py` — spec validity and that nginx/services expose exactly
   the documented public surface.
@@ -266,7 +334,7 @@ and `.../loans_test`; override them with `ITEMS_DATABASE_URL` and
 | | GitHub Actions | GitLab CI |
 |---|---|---|
 | Build + unit tests (PostgreSQL service) | `.github/workflows/ci.yml` → **Build & unit tests** | `.gitlab-ci.yml` → `unit-tests` |
-| Tests + full Compose build + smoke test | `ci.yml` → **Docker Compose build & smoke test** | `docker-build` |
+| Tests + full Compose build + smoke test + Jaeger trace check | `ci.yml` → **Docker Compose build & smoke test** | `docker-build` |
 | Extra check: lint (ruff) + coverage ≥ 90 % | `.github/workflows/quality.yml` | `lint`, `coverage` |
 
 All run on every push and pull request / merge request. Local equivalents:

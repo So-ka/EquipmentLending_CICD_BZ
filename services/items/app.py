@@ -9,7 +9,7 @@ from pathlib import Path
 
 from flask import Blueprint, Flask, current_app, g, jsonify, request
 
-from services.common import db, messaging, web
+from services.common import db, messaging, tracing, web
 
 from . import clients, projection, service
 
@@ -29,6 +29,8 @@ def load_config(overrides=None):
         "RABBITMQ_URL": os.environ.get("RABBITMQ_URL", messaging.DEFAULT_RABBITMQ_URL),
         "EVENTS_EXCHANGE": os.environ.get("EVENTS_EXCHANGE", messaging.DEFAULT_EXCHANGE),
         "EVENTS_QUEUE": os.environ.get("EVENTS_QUEUE", messaging.DEFAULT_QUEUE),
+        "OTEL_SERVICE_NAME": os.environ.get("OTEL_SERVICE_NAME", "equipment-lending-items"),
+        "OTEL_EXPORTER_OTLP_ENDPOINT": os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
     }
     config.update(overrides or {})
     return config
@@ -38,6 +40,8 @@ def create_app(overrides=None):
     app = Flask(__name__)
     app.config.update(load_config(overrides))
     app.json.sort_keys = False
+    tracing.setup(app.config["OTEL_SERVICE_NAME"], app.config["OTEL_EXPORTER_OTLP_ENDPOINT"])
+    tracing.instrument_app(app, app.config["OTEL_SERVICE_NAME"])
 
     db.wait_for_db(app.config["DATABASE_URL"])
     db.init_schema(app.config["DATABASE_URL"], SCHEMA_PATH)

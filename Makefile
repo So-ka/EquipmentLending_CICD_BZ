@@ -1,4 +1,4 @@
-.PHONY: up down test test-db test-local logs reset build-items build-loans
+.PHONY: up down test test-db test-local logs trace reset build-items build-loans
 
 # Start the whole stack in the background -> http://localhost:8000
 # RabbitMQ management UI -> http://localhost:15672
@@ -29,7 +29,12 @@ test-local: test-db
 	python3 -m venv .venv && .venv/bin/pip install -q -r requirements-dev.txt && .venv/bin/python -m pytest
 
 logs:
-	docker compose logs -f gateway items loans items-consumer loans-publisher rabbitmq
+	docker compose logs -f gateway items loans items-consumer loans-publisher rabbitmq jaeger
+
+# Create a loan, follow its trace across all services and print the Jaeger URL.
+# Requires a running stack (`make up`) and a local Python 3.12+.
+trace:
+	python3 scripts/trace_check.py
 
 # DANGER: stops the app AND deletes all database and RabbitMQ volumes (plus test-db).
 reset:

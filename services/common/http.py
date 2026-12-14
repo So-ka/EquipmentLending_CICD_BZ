@@ -3,7 +3,13 @@ import json
 import urllib.error
 import urllib.request
 
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind, Status, StatusCode
+
+from . import tracing
 from .errors import UpstreamError
+
+_tracer = trace.get_tracer("equipment-lending-http-client")
 
 
 class Upstream:
@@ -23,18 +29,34 @@ class Upstream:
         headers = {"Accept": "application/json", "X-Internal-Token": self.token}
         if data is not None:
             headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(
-            self.base_url + path, data=data, headers=headers, method=method
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                return response.status, _decode(response.read())
-        except urllib.error.HTTPError as exc:
-            return exc.code, _decode(exc.read())
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise UpstreamError(
-                f"The {self.name} service is unavailable.", {"service": self.name}
-            ) from exc
+        url = self.base_url + path
+        with _tracer.start_as_current_span(
+            f"{method} {url}",
+            kind=SpanKind.CLIENT,
+            attributes={
+                "http.request.method": method,
+                "url.full": url,
+                "server.address": self.name,
+                "peer.service": self.name,
+            },
+        ) as span:
+            tracing.inject_context(headers)
+            request = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                    span.set_attribute("http.response.status_code", response.status)
+                    return response.status, _decode(response.read())
+            except urllib.error.HTTPError as exc:
+                span.set_attribute("http.response.status_code", exc.code)
+                if exc.code >= 500:
+                    span.set_status(Status(StatusCode.ERROR))
+                return exc.code, _decode(exc.read())
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                span.record_exception(exc)
+                span.set_status(Status(StatusCode.ERROR))
+                raise UpstreamError(
+                    f"The {self.name} service is unavailable.", {"service": self.name}
+                ) from exc
 
 
 def _decode(raw):

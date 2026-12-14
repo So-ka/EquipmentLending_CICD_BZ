@@ -15,40 +15,62 @@ import time
 
 import pika
 import psycopg
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind
 from psycopg.rows import dict_row
 
-from services.common import db
+from services.common import db, tracing
 from services.common.messaging import connect, declare_topology
 
 from .app import SCHEMA_PATH, load_config
 
 log = logging.getLogger("loans.publisher")
+tracer = trace.get_tracer("equipment-lending-loans-publisher")
 
 
 def publish_pending(conn, channel, exchange, batch=50):
     """Publish one batch of unpublished outbox rows; return how many were sent."""
     with conn.transaction():
         rows = conn.execute(
-            "SELECT id, event_type, payload FROM outbox_event "
+            "SELECT id, event_type, payload, traceparent FROM outbox_event "
             "WHERE published_at IS NULL ORDER BY id LIMIT %s FOR UPDATE SKIP LOCKED",
             (batch,),
         ).fetchall()
         for row in rows:
-            channel.basic_publish(
-                exchange=exchange,
-                routing_key=row["event_type"],
-                body=json.dumps(row["payload"]).encode("utf-8"),
-                properties=pika.BasicProperties(
-                    delivery_mode=2,
-                    content_type="application/json",
-                    message_id=str(row["id"]),
-                    type=row["event_type"],
-                ),
-                mandatory=True,
-            )
-            conn.execute(
-                "UPDATE outbox_event SET published_at = now() WHERE id = %s", (row["id"],)
-            )
+            body = json.dumps(row["payload"]).encode("utf-8")
+            parent = tracing.context_from_traceparent(row["traceparent"])
+            with tracer.start_as_current_span(
+                f"publish {row['event_type']}",
+                context=parent,
+                kind=SpanKind.PRODUCER,
+                attributes={
+                    "service.name": "equipment-lending-loans-publisher",
+                    "messaging.system": "rabbitmq",
+                    "messaging.destination.name": exchange,
+                    "messaging.operation": "publish",
+                    "messaging.message.id": str(row["id"]),
+                    "messaging.message.body.size": len(body),
+                    "messaging.rabbitmq.destination.routing_key": row["event_type"],
+                },
+            ) as span:
+                carrier = tracing.inject_context({})
+                channel.basic_publish(
+                    exchange=exchange,
+                    routing_key=row["event_type"],
+                    body=body,
+                    properties=pika.BasicProperties(
+                        delivery_mode=2,
+                        content_type="application/json",
+                        message_id=str(row["id"]),
+                        type=row["event_type"],
+                        headers=carrier,
+                    ),
+                    mandatory=True,
+                )
+                span.set_attribute("messaging.message.published", True)
+                conn.execute(
+                    "UPDATE outbox_event SET published_at = now() WHERE id = %s", (row["id"],)
+                )
     return len(rows)
 
 
@@ -57,6 +79,7 @@ def main():  # pragma: no cover - long-running process
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
     )
     config = load_config()
+    tracing.setup(config["OTEL_SERVICE_NAME"], config["OTEL_EXPORTER_OTLP_ENDPOINT"])
     db.wait_for_db(config["DATABASE_URL"])
     db.init_schema(config["DATABASE_URL"], SCHEMA_PATH)
 

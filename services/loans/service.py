@@ -11,6 +11,7 @@ committed change is never lost when the broker is temporarily unavailable.
 import psycopg
 from psycopg.types.json import Jsonb
 
+from services.common import tracing
 from services.common.dates import check_range, parse_date
 from services.common.errors import ConflictError, NotFoundError, ValidationError
 
@@ -36,10 +37,15 @@ def _loan(row):
 
 
 def _record_event(conn, event_type, payload):
-    """Append one event to the transactional outbox (same transaction)."""
+    """Append one event to the transactional outbox (same transaction).
+
+    The current W3C trace context is stored next to the payload, so the
+    publisher and the items consumer can continue the same trace after the
+    asynchronous RabbitMQ hop.
+    """
     conn.execute(
-        "INSERT INTO outbox_event (event_type, payload) VALUES (%s, %s)",
-        (event_type, Jsonb(payload)),
+        "INSERT INTO outbox_event (event_type, payload, traceparent) VALUES (%s, %s, %s)",
+        (event_type, Jsonb(payload), tracing.current_traceparent()),
     )
 
 

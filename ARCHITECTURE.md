@@ -24,8 +24,10 @@ flowchart LR
     subgraph Loans["loans service"]
         L
         P["loans-publisher<br/>(worker, same image)"]
-        LDB[("PostgreSQL loans<br/>loan<br/>outbox_event")]
+        LDB[("PostgreSQL loans<br/>loan<br/>outbox_event<br/>+ traceparent")]
     end
+
+    J["Jaeger<br/>UI :16686<br/>OTLP/HTTP :4318"]
 
     I --> IDB
     C --> IDB
@@ -40,7 +42,49 @@ flowchart LR
     L -->|"rare HTTP:<br/>equipment exists?"| I
     I -->|"rare HTTP:<br/>purge loan history"| L
     C -->|"startup snapshot:<br/>active loan periods"| L
+
+    I -.->|"spans"| J
+    L -.->|"spans"| J
+    C -.->|"spans"| J
+    P -.->|"spans"| J
 ```
+
+## Distributed tracing
+
+Every application process exports OpenTelemetry spans over OTLP/HTTP to Jaeger.
+The nginx gateway is not itself instrumented, but forwards `traceparent` and
+`tracestate` from instrumented clients.
+
+| Hop | Instrumentation |
+|---|---|
+| browser → loans/items | Flask **SERVER** span, route and status; response has `X-Trace-Id` |
+| loans → items, items → loans | HTTP **CLIENT** span with W3C context injected; the callee's SERVER span is a child |
+| loans → outbox → publisher → RabbitMQ → consumer | `traceparent` stored in `outbox_event`, publisher creates a **PRODUCER** span and puts the context in the message headers, consumer creates a **CONSUMER** span as its child |
+| consumer start-up snapshot | **CONSUMER** span around the HTTP snapshot call |
+
+A single loan creation therefore appears in one trace across **four**
+processes: `equipment-lending-loans`, `equipment-lending-items`,
+`equipment-lending-loans-publisher` and `equipment-lending-items-consumer`.
+
+```text
+POST /api/v1/loans                      loans
+├── GET http://items:8000/internal/...   loans (client)
+│   └── GET /internal/equipment/<id>     items (server)
+└── publish loan.created                 loans-publisher (producer)
+    └── process loan.created             items-consumer (consumer)
+```
+
+Verify it with the stack running:
+
+```powershell
+.venv\Scripts\python.exe scripts\trace_check.py
+```
+
+The script creates a temporary equipment item and loan, follows the
+`X-Trace-Id` response header into Jaeger, waits until all four services are
+present, prints the tree above and deletes the fixture. Traces are visible at
+http://localhost:16686. Jaeger all-in-one keeps them in memory, so a Jaeger
+restart clears trace history but not application data.
 
 ## Communication paths
 
@@ -94,6 +138,7 @@ make up
 | Swagger docs | http://localhost:8000/api/v1/docs |
 | Health | http://localhost:8000/api/v1/health |
 | RabbitMQ management | http://localhost:15672 |
+| Jaeger trace UI | http://localhost:16686 |
 
 RabbitMQ default login: `lending` / `lending`.
 
@@ -101,8 +146,9 @@ RabbitMQ default login: `lending` / `lending`.
 
 ```powershell
 docker compose ps
-docker compose logs -f gateway items loans items-consumer loans-publisher rabbitmq
+docker compose logs -f gateway items loans items-consumer loans-publisher rabbitmq jaeger
 docker compose run --rm --build tests
+.venv\Scripts\python.exe scripts\trace_check.py
 
 # stop, keep all data
 docker compose --profile test down
@@ -115,5 +161,9 @@ docker compose --profile test down -v
 
 The pytest suite uses real PostgreSQL and real HTTP. RabbitMQ is simulated by
 `ProjectingClient`, which drains the outbox and applies events to the items
-projection after each request. `scripts/smoke.py` exercises the real RabbitMQ
-hop against the running Compose stack.
+projection after each request. `tests/test_tracing.py` uses an in-memory span
+exporter to assert that the trace continues through the outbox and RabbitMQ,
+and across a real HTTP call between two instrumented Flask apps.
+`scripts/smoke.py` exercises the real RabbitMQ hop and
+`scripts/trace_check.py` the real Jaeger hop against the running Compose
+stack.

@@ -3,6 +3,7 @@ name: equipment-lending
 x-internal: &internal
   INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
   UPSTREAM_TIMEOUT: "2"
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
 
 x-messaging: &messaging
   INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
@@ -10,6 +11,7 @@ x-messaging: &messaging
   RABBITMQ_URL: amqp://lending:${RABBITMQ_PASSWORD:-lending}@rabbitmq:5672/%2F
   EVENTS_EXCHANGE: lending.events
   EVENTS_QUEUE: items.loan-events
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
 
 services:
   # ------------------------------------------------------------------ edge
@@ -37,6 +39,8 @@ services:
     depends_on:
       items-db:
         condition: service_healthy
+      jaeger:
+        condition: service_started
     restart: unless-stopped
 
   # Same image, different process: consumes loan.* events and maintains the
@@ -51,6 +55,7 @@ services:
       disable: true
     environment:
       <<: *messaging
+      OTEL_SERVICE_NAME: equipment-lending-items-consumer
       DATABASE_URL: postgresql://items:${ITEMS_DB_PASSWORD:-items}@items-db:5432/items
       LOANS_URL: http://loans:8000
     depends_on:
@@ -60,6 +65,8 @@ services:
         condition: service_healthy
       loans:
         condition: service_healthy
+      jaeger:
+        condition: service_started
     restart: unless-stopped
 
   items-db:
@@ -90,6 +97,8 @@ services:
     depends_on:
       loans-db:
         condition: service_healthy
+      jaeger:
+        condition: service_started
     restart: unless-stopped
 
   # Same image, different process: forwards the transactional outbox to RabbitMQ.
@@ -103,12 +112,15 @@ services:
       disable: true
     environment:
       <<: *messaging
+      OTEL_SERVICE_NAME: equipment-lending-loans-publisher
       DATABASE_URL: postgresql://loans:${LOANS_DB_PASSWORD:-loans}@loans-db:5432/loans
     depends_on:
       loans-db:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+      jaeger:
+        condition: service_started
     restart: unless-stopped
 
   loans-db:
@@ -124,6 +136,17 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
+    restart: unless-stopped
+
+  # ------------------------------------------------------------ observability
+  # All-in-one Jaeger: UI on 16686, OTLP/HTTP ingestion on 4318.
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"        # Jaeger UI: http://localhost:16686
+      - "4318:4318"          # OTLP/HTTP, useful for local instrumentation
     restart: unless-stopped
 
   # ------------------------------------------------------------ messaging

@@ -87,6 +87,7 @@ docker-build:
     - docker compose --profile test down
     - docker compose up -d --wait
     - docker compose run --rm --no-deps tests python - http://gateway read < scripts/smoke.py
+    - docker compose run --rm --no-deps tests python - --base http://gateway --jaeger http://jaeger:16686 < scripts/trace_check.py
     - docker image ls
   after_script:
     - docker compose logs || true

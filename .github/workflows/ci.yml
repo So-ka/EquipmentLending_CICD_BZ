@@ -86,6 +86,9 @@ jobs:
           docker compose up -d --wait
           python3 scripts/smoke.py http://localhost:8000 read
 
+      - name: Trace check through Jaeger
+        run: python3 scripts/trace_check.py
+
       - name: Show container logs on failure
         if: failure()
         run: docker compose logs
