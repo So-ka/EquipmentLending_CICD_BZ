@@ -145,6 +145,43 @@ suite runs without a collector.
 The public URLs, payloads and status codes are unchanged from Checkpoint 3;
 the documented `503 service_unavailable` is still the only new failure mode.
 
+## Performance and resilience (Checkpoint 8)
+
+`locustfile.py` defines a browser-like, read-heavy workload (browse catalogue,
+search availability, list loans, create and cancel a loan). Every simulated user
+owns one equipment item and cleans it up, so runs are repeatable and do not
+collide on the overlap rule.
+
+```bash
+make load                                   # 25 users, 5/s ramp, 60 s
+make load USERS=40 RATE=10 TIME=120s        # sustained capacity run
+make resilience                             # stop/start each critical part
+```
+
+Measured on this machine (Docker VM: 8 CPUs, 1.92 GiB RAM, shared host):
+
+| Users | Throughput | p50 | p95 | p99 | Failures |
+|---:|---:|---:|---:|---:|---:|
+| 25 | 40.6 req/s | 40 ms | 110 ms | 210 ms | 0 |
+| 40 | 60.2 req/s | 62 ms | 240 ms | 880 ms | 0 |
+| 50 | 65.9 req/s | 130 ms | 540 ms | 1300 ms | 0 |
+| 75 | 66.7 req/s | 230 ms | 1600 ms | 2300 ms | 0 |
+| 100 (40 s probe) | 43.3 req/s | 480 ms | 4100 ms | 4600 ms | 0.10 % |
+
+* **Comfortable capacity: 40 concurrent users** (≈ 60 req/s, p95 240 ms).
+* Throughput plateaus at **≈ 66 req/s** beyond 50 users; the items service is the
+  bottleneck (81 % CPU, 2 sync workers), not the broker or the databases.
+* 100 users is beyond capacity: p95 above 4 s and the first `503`s.
+
+`scripts/resilience_check.py` stops `items`, `loans`, `rabbitmq`,
+`items-consumer` and `loans-publisher` one at a time, verifies what still works
+and what fails closed, then restarts each and confirms recovery. All five
+scenarios pass; writes survive broker and worker outages through the outbox and
+the projection catches up after restart.
+
+Full method, trace evidence (success and error), the failure matrix and the
+modularity review are in **`QUALITY_ASSESSMENT.md`**.
+
 ## Commands (from a fresh checkout)
 
 Requires Docker with the Compose plugin. `make` is convenient but optional.
@@ -157,6 +194,8 @@ make down        # stop and remove the containers (all data volumes are kept)
 make test        # run the test suite in Docker against an isolated PostgreSQL
 make logs        # follow all application, worker and broker logs
 make trace       # create a loan and print its multi-service Jaeger trace
+make load        # Locust load test (USERS/RATE/TIME overridable)
+make resilience  # stop/start each critical service and verify recovery
 ```
 
 Without `make`:
@@ -171,7 +210,8 @@ docker compose build loans
 
 Other helpers: `make build-items`, `make build-loans`, `make reset`
 (**deletes all database and RabbitMQ volumes**), `make test-db` +
-`make test-local` (pytest in `.venv` against `localhost:55432`).
+`make test-local` (pytest in `.venv` against `localhost:55432`),
+`make load` and `make resilience`.
 
 Optional `.env` overrides: `ITEMS_DB_PASSWORD`, `LOANS_DB_PASSWORD`,
 `RABBITMQ_PASSWORD`, `INTERNAL_TOKEN` (defaults are development-only).
@@ -424,10 +464,13 @@ services/common/         errors, dates, PostgreSQL helpers, HTTP client, messagi
 services/items/          equipment schema/rules, app, projection, consumer, Dockerfile
 services/loans/          loans schema/rules, app, outbox publisher, Dockerfile
 tests/                   pytest suite (real HTTP + real PostgreSQL) + Dockerfile
-scripts/                 smoke.py (Compose end-to-end), junit_summary.py
+scripts/                 smoke.py, trace_check.py, resilience_check.py,
+                         junit_summary.py
+locustfile.py            Locust performance test (browse + borrow + cancel)
 lending.py               CLI over the public REST API
 db/test-init.sql         creates the second database in the test container
 docker-compose.yml       gateway, services, workers, RabbitMQ, two databases
 .github/workflows/       ci.yml, quality.yml        .gitlab-ci.yml
-Makefile, requirements*.txt, .coveragerc, ruff.toml, CODE_REVIEW.md
+Makefile, requirements*.txt, .coveragerc, ruff.toml
+CODE_REVIEW.md, QUALITY_ASSESSMENT.md
 ```

@@ -94,7 +94,11 @@ def main():  # pragma: no cover - long-running process
                 while True:
                     sent = publish_pending(conn, channel, config["EVENTS_EXCHANGE"])
                     if sent == 0:
-                        time.sleep(0.5)
+                        # Pump Pika's I/O while idle: a plain sleep stops
+                        # heartbeats, RabbitMQ drops the connection after the
+                        # heartbeat timeout, and the next event is published
+                        # twice (once on the dead socket, once after reconnect).
+                        connection.process_data_events(time_limit=0.5)
                     else:
                         log.info("published %d event(s)", sent)
         except (pika.exceptions.AMQPError, psycopg.OperationalError) as exc:

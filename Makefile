@@ -1,4 +1,11 @@
-.PHONY: up down test test-db test-local logs trace reset build-items build-loans
+.PHONY: up down test test-db test-local logs trace load resilience reset build-items build-loans
+
+# Load test defaults; override on the command line, e.g.
+#   make load USERS=40 RATE=10 TIME=120s
+USERS ?= 25
+RATE ?= 5
+TIME ?= 60s
+HOST ?= http://localhost:8000
 
 # Start the whole stack in the background -> http://localhost:8000
 # RabbitMQ management UI -> http://localhost:15672
@@ -35,6 +42,16 @@ logs:
 # Requires a running stack (`make up`) and a local Python 3.12+.
 trace:
 	python3 scripts/trace_check.py
+
+# Locust load test against the running stack (installed by requirements-dev.txt).
+load:
+	python3 -m locust -f locustfile.py --headless -u $(USERS) -r $(RATE) -t $(TIME) \
+		--host $(HOST) --only-summary
+
+# Fault injection: stop/start items, loans, RabbitMQ and both workers, then
+# verify that the rest keeps working and that everything recovers.
+resilience:
+	python3 scripts/resilience_check.py
 
 # DANGER: stops the app AND deletes all database and RabbitMQ volumes (plus test-db).
 reset:

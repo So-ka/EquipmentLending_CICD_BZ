@@ -86,6 +86,18 @@ present, prints the tree above and deletes the fixture. Traces are visible at
 http://localhost:16686. Jaeger all-in-one keeps them in memory, so a Jaeger
 restart clears trace history but not application data.
 
+## Quality attributes
+
+Measured against the running stack; details and raw numbers in
+`QUALITY_ASSESSMENT.md`.
+
+| Attribute | Evidence |
+|---|---|
+| Performance | Locust: comfortable at 40 users (60 req/s, p95 240 ms); throughput plateaus near 66 req/s; items service is the bottleneck |
+| Observability | One loan creation = one trace across loans, items, publisher and consumer; failures recorded as error spans |
+| Resilience | Stopping items, loans, RabbitMQ, consumer or publisher leaves the rest usable and recovers automatically; writes never depend on the broker |
+| Modularity | Separate databases and images, explicit REST/event contracts, fail-closed internal calls; shared `services/common` is the main coupling |
+
 ## Communication paths
 
 | Path | Type | When | Failure behaviour |
@@ -149,6 +161,8 @@ docker compose ps
 docker compose logs -f gateway items loans items-consumer loans-publisher rabbitmq jaeger
 docker compose run --rm --build tests
 .venv\Scripts\python.exe scripts\trace_check.py
+.venv\Scripts\python.exe -m locust -f locustfile.py --headless -u 40 -r 10 -t 120s --host http://localhost:8000 --only-summary
+.venv\Scripts\python.exe scripts\resilience_check.py
 
 # stop, keep all data
 docker compose --profile test down
